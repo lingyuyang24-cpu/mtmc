@@ -168,6 +168,281 @@ p {
   height: calc(100% - 23px)
 }
 
+.trajectory-columns {
+  grid-template-columns: minmax(0, 1.7fr) minmax(320px, .8fr)
+}
+
+.trajectory-columns.region-setup-active {
+  grid-template-columns: minmax(0, 1fr)
+}
+
+.trajectory-columns.region-setup-active>.panel:last-child {
+  grid-row: 1
+}
+
+.trajectory-columns.region-setup-active>.panel:first-child {
+  grid-row: 2
+}
+
+.trajectory-columns hr {
+  border: 0;
+  border-top: 1px solid var(--line);
+  margin: 24px 0
+}
+
+.trajectory-map-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(420px, 100%), 1fr));
+  gap: 18px;
+  align-items: start
+}
+
+.trajectory-camera-card {
+  min-width: 0;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  overflow: hidden;
+  background: #f6f9f9
+}
+
+.trajectory-camera-card.expanded {
+  grid-column: 1 / -1
+}
+
+.trajectory-camera-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--line);
+  background: #fff
+}
+
+.trajectory-camera-card h3 {
+  margin: 0;
+  font-size: 15px
+}
+
+.trajectory-expand {
+  min-width: 62px;
+  padding: 6px 12px;
+  font-size: 13px
+}
+
+.trajectory-camera-card .canvas-wrap {
+  border: 0;
+  border-radius: 0
+}
+
+.trajectory-camera-card canvas {
+  display: block;
+  width: 100%;
+  height: auto
+}
+
+.trajectory-camera-card canvas.region-drawing {
+  cursor: crosshair
+}
+
+.region-fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  margin: 14px 0
+}
+
+.region-actions {
+  flex-wrap: wrap
+}
+
+.region-list {
+  margin: 14px 0
+}
+
+.region-chip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px
+}
+
+.region-chip-main {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0
+}
+
+.region-swatch {
+  width: 13px;
+  height: 13px;
+  border-radius: 50%;
+  flex: 0 0 auto
+}
+
+.region-results {
+  width: 100%;
+  margin-top: 14px;
+  border-collapse: collapse;
+  font-size: 13px
+}
+
+.region-results th,
+.region-results td {
+  padding: 9px 7px;
+  border-bottom: 1px solid var(--line);
+  text-align: left;
+  vertical-align: top
+}
+
+.region-people {
+  margin: 6px 0 0;
+  padding-left: 18px;
+  color: var(--muted)
+}
+
+.trajectory-file-button {
+  margin-top: 16px
+}
+
+.pretrack-region-setup {
+  margin: 12px 0
+}
+
+.trajectory-video-item {
+  background: #f5f8f8;
+  border: 1px solid #dbe8e8;
+  border-radius: 10px;
+  padding: 12px;
+  min-width: 0
+}
+
+.trajectory-video-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px
+}
+
+.trajectory-video-header small,
+.preview-status {
+  display: block;
+  color: var(--muted)
+}
+
+.pretrack-preview {
+  position: relative;
+  margin-top: 12px;
+  overflow: hidden;
+  border: 1px solid #b9cece;
+  border-radius: 8px;
+  background: #15262c
+}
+
+.pretrack-preview canvas {
+  width: 100%;
+  height: auto;
+  cursor: crosshair;
+  touch-action: none;
+  user-select: none
+}
+
+.trajectory-video-item input[type="range"] {
+  margin-top: 8px;
+  padding: 0;
+  min-height: 24px
+}
+
+.preview-status {
+  margin-top: 2px
+}
+
+.preview-status.preview-error {
+  color: #a62835
+}
+
+.pretrack-drag-hint {
+  margin: 7px 0;
+  color: #35635f;
+  font-size: 12px
+}
+
+.pretrack-region-list {
+  display: grid;
+  gap: 7px;
+  margin-top: 8px
+}
+
+.pretrack-region-row {
+  display: grid;
+  grid-template-columns: 14px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px
+}
+
+.pretrack-region-row input {
+  min-height: 34px;
+  padding: 5px 8px
+}
+
+.pretrack-region-row button {
+  min-height: 34px;
+  padding: 4px 10px
+}
+
+.trajectory-video-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0
+}
+
+.trajectory-video-controls select {
+  min-width: 130px
+}
+
+.check-row {
+  flex-direction: row;
+  align-items: center;
+  gap: 9px;
+  margin: 14px 0;
+  color: var(--ink)
+}
+
+.check-row input {
+  width: 18px;
+  height: 18px;
+  margin: 0;
+  accent-color: var(--teal)
+}
+
+#trajectory-progress {
+  width: 100%;
+  height: 12px;
+  accent-color: var(--teal)
+}
+
+@media (max-width: 680px) {
+  .trajectory-video-header {
+    align-items: stretch;
+    flex-direction: column
+  }
+
+  .trajectory-video-controls {
+    width: 100%
+  }
+
+  .trajectory-video-controls select {
+    flex: 1;
+    min-width: 0
+  }
+
+  .region-fields {
+    grid-template-columns: 1fr
+  }
+}
+
 .section-title {
   display: flex;
   align-items: flex-start;

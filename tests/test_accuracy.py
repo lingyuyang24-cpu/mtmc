@@ -149,10 +149,9 @@ class GlobalIdentityTests(unittest.TestCase):
     def test_wrong_person_at_same_position_does_not_inherit_id(self):
         manager = self.make_manager(same_camera_reconnect=True, reconnect_confirm_frames=4)
         self.feed(manager=manager)
-        results = self.feed(local=2, feature=B, start=1, count=6, manager=manager)
+        results = self.feed(local=2, feature=B, start=1, count=14, manager=manager)
         self.assertNotIn(1, results)
-        self.assertEqual(results[-1], 2)  # Reject the implausible position candidate immediately.
-        self.assertEqual(self.feed(local=2, feature=B, start=2, manager=manager)[-1], 2)
+        self.assertEqual(results[-1], 2)
         np.testing.assert_array_equal(manager.global_tracks[1].features, [A])
 
     def test_same_camera_pose_change_reconnects_with_spatial_continuity(self):
@@ -195,6 +194,260 @@ class GlobalIdentityTests(unittest.TestCase):
         results = [manager.update_track(0, 2, query, BOX, .9, 20+i*.1)
                    for i in range(6)]
         self.assertEqual(results[-1], 1)
+
+    def test_short_occlusion_uses_last_local_position_with_moderate_pose_change(self):
+        manager = self.make_manager(
+            threshold=.35,
+            strong_threshold=.25,
+            same_camera_reconnect=True,
+            same_camera_short_reconnect_timeout=20,
+            same_camera_short_reconnect_distance=.6,
+            same_camera_short_reconnect_reid_threshold=.65,
+            reconnect_confirm_frames=4,
+            reconnect_confirm_ratio=.75,
+        )
+        self.feed(manager=manager)  # GID 1 in camera 0.
+        old_box = (100, 20, 140, 100)
+        manager.update_track(0, 1, None, old_box, 0, 10)
+
+        # GID 2 is a moderately better appearance match, but has no camera-0
+        # position history. This reproduces a person emerging from behind a
+        # pillar with a changed crop and pose.
+        # The spatial candidate may be retrieved with a wider ceiling, but the
+        # final appearance remains inside the independent strict commit limit.
+        query_angle = math.acos(.70)
+        query = np.array([math.cos(query_angle), math.sin(query_angle)], dtype=np.float32)
+        other_angle = query_angle + math.acos(.56)
+        other = np.array([math.cos(other_angle), math.sin(other_angle)], dtype=np.float32)
+        self.feed(camera=1, local=1, feature=other, start=2, manager=manager)
+
+        moved_box = (120, 20, 160, 100)
+        results = [manager.update_track(0, 2, query, moved_box, .9, 11 + i * .1)
+                   for i in range(7)]
+        self.assertEqual(results[-1], 1)
+        self.assertEqual(manager.local_tracks[(0, 2)].global_id, 1)
+        self.assertEqual(len(manager.global_tracks), 2)
+
+    def test_loose_short_reconnect_candidate_cannot_bypass_strict_commit(self):
+        manager = self.make_manager(
+            threshold=.35,
+            same_camera_reconnect=True,
+            same_camera_short_reconnect_timeout=3,
+            same_camera_short_reconnect_distance=.5,
+            same_camera_short_reconnect_reid_threshold=.65,
+            same_camera_conflict_continuity=0,
+            reconnect_confirm_threshold=.38,
+            reconnect_confirm_frames=4,
+            reconnect_confirm_ratio=.75)
+        self.feed(manager=manager)
+        manager.update_track(0, 1, None, BOX, 0, 1)
+        weak = np.array([.52, math.sqrt(1-.52**2)], dtype=np.float32)
+        results = [manager.update_track(0, 2, weak, BOX, .9, 2.0+i*.1)
+                   for i in range(14)]
+        self.assertNotIn(1, results)
+        self.assertIn(1, manager.local_tracks[(0, 2)].temporary_blocked_ids)
+
+    def test_short_bridge_uses_track_entry_before_person_walks_away(self):
+        manager = self.make_manager(
+            threshold=.1,
+            candidate_threshold=.45,
+            same_camera_reconnect=True,
+            same_camera_conflict_continuity=0,
+            same_camera_short_reconnect_timeout=3,
+            same_camera_short_reconnect_distance=.5,
+            same_camera_short_reconnect_reid_threshold=.65,
+            reconnect_confirm_threshold=.38,
+            reconnect_confirm_frames=4,
+            reconnect_confirm_ratio=.75)
+        self.feed(manager=manager)
+
+        # Another camera briefly creates a duplicate gallery that is a better
+        # appearance match to the changed view than the original GID.
+        query_angle = math.acos(.47)  # distance .53 from GID 1
+        query = np.array([math.cos(query_angle), math.sin(query_angle)], dtype=np.float32)
+        duplicate_angle = query_angle + math.acos(.54)  # distance .46 from query
+        duplicate = np.array(
+            [math.cos(duplicate_angle), math.sin(duplicate_angle)], dtype=np.float32)
+        self.feed(camera=1, feature=duplicate, start=.2, manager=manager)
+        self.assertEqual(len(manager.global_tracks), 2)
+
+        near_entry = (40, 20, 80, 100)
+        far_after_confirmation_delay = (160, 20, 200, 100)
+        self.assertIsNone(manager.update_track(0, 2, query, near_entry, .9, .4))
+        self.assertIsNone(manager.update_track(
+            0, 2, query, far_after_confirmation_delay, .9, .5))
+        state = manager.local_tracks[(0, 2)]
+        self.assertEqual(state.candidate_id, 1)
+        self.assertLess(state.candidate_entry_spatial, .5)
+
+        results = [manager.update_track(
+            0, 2, query, far_after_confirmation_delay, .9, .6+i*.1)
+                   for i in range(4)]
+        self.assertEqual(results[-1], 1)
+        self.assertEqual(state.global_id, 1)
+        for i in range(4):
+            manager.update_track(
+                0, 2, query, far_after_confirmation_delay, .9, 1.1+i*.1)
+        self.assertEqual(state.global_id, 1)
+        self.assertIsNone(state.reconnect_probation_source)
+
+    def test_reconnect_gallery_is_quarantined_until_clean_probation(self):
+        events = []
+        manager = self.make_manager(
+            same_camera_reconnect=True,
+            same_camera_short_reconnect_timeout=3,
+            same_camera_short_reconnect_distance=.5,
+            same_camera_short_reconnect_reid_threshold=.45,
+            reconnect_confirm_threshold=.38,
+            reconnect_confirm_frames=4,
+            reconnect_confirm_ratio=.75,
+            reconnect_probation_windows=2,
+            decision_log=events.append)
+        self.feed(manager=manager)
+        changed = np.array([.70, math.sqrt(1-.70**2)], dtype=np.float32)
+        for i in range(6):
+            manager.update_track(0, 2, changed, BOX, .9, 1+i*.1)
+        state = manager.local_tracks[(0, 2)]
+        self.assertEqual(state.global_id, 1)
+        self.assertEqual(len(manager.global_tracks[1].features), 1)
+        for i in range(4):
+            manager.update_track(0, 2, changed, BOX, .9, 2+i*.1)
+        self.assertIsNone(state.reconnect_probation_source)
+        self.assertGreater(len(manager.global_tracks[1].features), 1)
+        self.assertIn('reconnect_committed', [event['action'] for event in events])
+
+    def test_bad_reconnect_rolls_back_before_gallery_pollution(self):
+        events = []
+        manager = self.make_manager(
+            same_camera_reconnect=True,
+            same_camera_short_reconnect_timeout=3,
+            same_camera_short_reconnect_distance=.5,
+            same_camera_short_reconnect_reid_threshold=.45,
+            reconnect_confirm_threshold=.38,
+            reconnect_confirm_frames=4,
+            reconnect_confirm_ratio=.75,
+            reconnect_probation_windows=2,
+            decision_log=events.append)
+        self.feed(manager=manager)
+        changed = np.array([.65, math.sqrt(1-.65**2)], dtype=np.float32)
+        for i in range(6):
+            manager.update_track(0, 2, changed, BOX, .9, 1+i*.1)
+        self.assertEqual(manager.local_tracks[(0, 2)].global_id, 1)
+        before = np.asarray(manager.global_tracks[1].features).copy()
+        for i in range(4):
+            manager.update_track(0, 2, B, BOX, .9, 2+i*.1)
+        state = manager.local_tracks[(0, 2)]
+        self.assertIsNone(state.global_id)
+        self.assertIn(1, state.temporary_blocked_ids)
+        np.testing.assert_array_equal(before, manager.global_tracks[1].features)
+        self.assertIn('reconnect_rolled_back', [event['action'] for event in events])
+
+    def test_bad_initial_occlusion_crops_can_recover_in_rolling_window(self):
+        manager = self.make_manager(
+            same_camera_reconnect=True,
+            same_camera_conflict_continuity=0,
+            same_camera_short_reconnect_reid_threshold=.45,
+            reconnect_confirm_threshold=.2,
+            reconnect_confirm_frames=4,
+            reconnect_confirm_ratio=.75)
+        self.feed(manager=manager)
+        changed = np.array([.70, math.sqrt(1-.70**2)], dtype=np.float32)
+        early = self.feed(local=2, feature=changed, start=1, count=6, manager=manager)
+        self.assertNotIn(1, early)
+        recovered = self.feed(local=2, feature=A, start=2, count=4, manager=manager)
+        self.assertEqual(recovered[-1], 1)
+        self.assertEqual(len(manager.global_tracks), 1)
+
+    def test_independent_aggregate_can_confirm_noisy_single_crops(self):
+        manager = self.make_manager(
+            same_camera_reconnect=True,
+            same_camera_conflict_continuity=0,
+            same_camera_short_reconnect_reid_threshold=.45,
+            reconnect_confirm_threshold=.2,
+            reconnect_confirm_frames=4,
+            reconnect_confirm_ratio=.75)
+        self.feed(manager=manager)
+        changed = np.array([.75, math.sqrt(1-.75**2)], dtype=np.float32)
+        results = self.feed(local=2, feature=changed, start=1, count=6, manager=manager)
+        self.assertEqual(results[-1], 1)
+        self.assertEqual(len(manager.global_tracks), 1)
+
+    def test_rejected_predecessor_is_retried_after_cooldown(self):
+        manager = self.make_manager(
+            same_camera_reconnect=True,
+            same_camera_conflict_continuity=0,
+            reconnect_retry_seconds=1,
+            same_camera_short_reconnect_reid_threshold=.45,
+            reconnect_confirm_threshold=.2,
+            reconnect_confirm_frames=2,
+            reconnect_confirm_ratio=1)
+        self.feed(manager=manager)
+        changed = np.array([.70, math.sqrt(1-.70**2)], dtype=np.float32)
+        self.feed(local=2, feature=changed, start=1, count=8, manager=manager)
+        state = manager.local_tracks[(0, 2)]
+        self.assertIn(1, state.temporary_blocked_ids)
+        recovered = self.feed(local=2, feature=A, start=3, count=4, manager=manager)
+        self.assertEqual(recovered[-1], 1)
+        self.assertNotIn(1, state.temporary_blocked_ids)
+
+    def test_short_media_track_can_be_established_by_clean_feature_count(self):
+        manager = self.make_manager(
+            same_camera_reconnect=True,
+            same_camera_conflict_continuity=5,
+            reconnect_confirm_frames=4,
+            reconnect_confirm_ratio=.75)
+        self.feed(count=8, manager=manager)  # 0.7 s, but eight clean ReID observations.
+        results = self.feed(local=2, start=1, count=6, manager=manager)
+        self.assertEqual(results[-1], 1)
+        self.assertEqual(len(manager.global_tracks), 1)
+
+    def test_better_position_candidate_displaces_detector_order_winner(self):
+        events = []
+        manager = self.make_manager(
+            same_camera_reconnect=True,
+            same_camera_conflict_continuity=0,
+            same_camera_short_reconnect_reid_threshold=.65,
+            reconnect_confirm_threshold=.38,
+            reconnect_confirm_frames=4,
+            reconnect_confirm_ratio=.75,
+            decision_log=events.append)
+        self.feed(manager=manager)
+        weak = np.array([.70, math.sqrt(1-.70**2)], dtype=np.float32)
+        self.feed(local=2, feature=weak, start=1, count=2, manager=manager)
+        self.assertEqual(manager.local_tracks[(0, 2)].candidate_id, 1)
+        for now in (1.2, 1.3):
+            manager.update_camera(0, [observation(2, weak), observation(3, A)], now)
+        self.assertIsNone(manager.local_tracks[(0, 2)].candidate_id)
+        self.assertEqual(manager.local_tracks[(0, 3)].candidate_id, 1)
+        for now in (1.4, 1.5, 1.6, 1.7):
+            result = manager.update_camera(
+                0, [observation(2, weak), observation(3, A)], now)
+        self.assertEqual(result[3], 1)
+        self.assertNotEqual(result[2], 1)
+        self.assertIn('position_candidate_displaced',
+                      [event['action'] for event in events])
+
+    def test_stale_reconnect_probation_restores_previous_position(self):
+        manager = self.make_manager(
+            stale_timeout=1,
+            same_camera_reconnect=True,
+            same_camera_short_reconnect_timeout=3,
+            same_camera_short_reconnect_distance=.5,
+            same_camera_short_reconnect_reid_threshold=.45,
+            reconnect_confirm_threshold=.38,
+            reconnect_confirm_frames=4,
+            reconnect_confirm_ratio=.75,
+            reconnect_probation_windows=2)
+        self.feed(manager=manager)
+        previous = dict(manager.global_tracks[1].camera_states[0])
+        changed = np.array([.70, math.sqrt(1-.70**2)], dtype=np.float32)
+        moved = (25, 20, 65, 100)
+        for i in range(6):
+            manager.update_track(0, 2, changed, moved, .9, 1+i*.1)
+        self.assertEqual(manager.local_tracks[(0, 2)].global_id, 1)
+        self.assertNotEqual(manager.global_tracks[1].camera_states[0], previous)
+        manager.cleanup(3)
+        self.assertEqual(manager.global_tracks[1].camera_states[0], previous)
 
     def test_old_position_not_used_for_reconnect(self):
         manager = self.make_manager(same_camera_reconnect=True)
@@ -259,9 +512,9 @@ class GlobalIdentityTests(unittest.TestCase):
         self.feed(camera=1, feature=B, start=0, manager=manager)
         # Appearance is outside strict acceptance, but supports a GID 1 reconnect.
         self.feed(local=2, feature=[.75, math.sqrt(1-.75**2)], start=1, manager=manager)
-        self.feed(local=2, feature=B, start=1.2, count=4, manager=manager)
+        self.feed(local=2, feature=B, start=1.2, count=12, manager=manager)
         self.assertIsNone(manager.local_tracks[(0, 2)].global_id)
-        self.assertEqual(self.feed(local=2, feature=B, start=2, count=4, manager=manager)[-1], 2)
+        self.assertEqual(self.feed(local=2, feature=B, start=3, count=4, manager=manager)[-1], 2)
         self.assertEqual(len(manager.global_tracks), 2)
 
     def test_euclidean_gallery_updates_use_euclidean_distance(self):
@@ -294,6 +547,29 @@ class CameraTrackerTests(unittest.TestCase):
     def test_occlusion_blocks_features_but_not_tracks(self):
         self.assertEqual(reid_feature_quality(self.frame, BOX, 0.9, self.args, 5, [BOX]), 0)
         self.assertGreater(reid_feature_quality(self.frame, BOX, 0.9, self.args, 5), 0)
+        self.assertEqual(reid_feature_quality(
+            self.frame, BOX, 0.9, self.args, 5, visibility_ratio=.5), 0)
+
+    def test_box_height_floor_scales_down_with_video_resolution(self):
+        self.args.global_feature_min_box_height = 96
+        self.args.global_feature_min_box_height_ratio = .067
+        low = np.zeros((720, 1280, 3), dtype=np.uint8)
+        high = np.zeros((1440, 2560, 3), dtype=np.uint8)
+        self.assertGreater(reid_feature_quality(
+            low, (10, 10, 40, 60), .9, self.args, 5), 0)
+        self.assertGreater(reid_feature_quality(
+            high, (20, 20, 80, 120), .9, self.args, 5), 0)
+        self.assertEqual(reid_feature_quality(
+            low, (10, 10, 40, 49), .9, self.args, 5), 0)
+
+    def test_tracker_age_is_normalized_by_observed_media_time(self):
+        detector = SimpleNamespace(detect_image_with_scores=lambda image: ([[20, 20, 40, 80]], [0.9]))
+        encoder = lambda frame, boxes, camera_id: np.array([A for _ in boxes])
+        self.args.tracker_max_age_seconds = 2.0
+        tracker = CameraTracker(0, detector, encoder, self.args)
+        tracker.process(self.frame, 10.0)
+        tracker.process(self.frame, 10.5)
+        self.assertEqual(tracker.tracker.max_age, 4)
 
     def test_local_tracker_preserves_scores_and_handles_missed_frames(self):
         detector = SimpleNamespace(detect_image_with_scores=lambda image: ([[20, 20, 40, 80]], [0.9]))

@@ -106,6 +106,24 @@ class Reporter:
                 for p in sorted((self.directory / 'artifacts').iterdir())
                 if p.is_file() and p.suffix in ('.avi', '.mp4', '.json', '.jsonl')]
 
+    def prune_previews(self, keep=1):
+        """Keep only the newest completed thumbnail for each camera."""
+        for retained in self.preview_files.values():
+            for path in retained[:-keep] if keep else retained:
+                try:
+                    path.unlink(missing_ok=True)
+                except PermissionError:
+                    # A browser or antivirus may briefly hold the current file
+                    # on Windows; retention cleanup will remove it later.
+                    pass
+        if keep:
+            self.preview_files = {
+                camera_id: retained[-keep:]
+                for camera_id, retained in self.preview_files.items()
+            }
+        else:
+            self.preview_files.clear()
+
 
 def load_models(spec, check):
     """为一个工作线程创建独立模型，不与其他视频推理线程共享可变状态。"""
@@ -152,12 +170,15 @@ def run_worker(spec, events, cancel):
             reporter.started = time.monotonic()
             reporter.emit(force=True)
             run_online(spec, detector, encoder, reporter)
+        reporter.prune_previews()
         reporter.emit(force=True, status='completed', message='追踪完成，结果可下载。',
                       progress=100 if spec['mode'] == 'offline' else None,
                       artifacts=reporter.artifacts())
     except Cancelled:
+        reporter.prune_previews()
         events.put({'status': 'cancelled', 'message': '任务已停止。', 'artifacts': reporter.artifacts()})
     except Exception as exc:
+        reporter.prune_previews()
         message = str(exc)
         memory_error = isinstance(exc, MemoryError) or 'out of memory' in message.lower()
         # 先脱敏原始异常，避免地址匹配吞掉紧接在 URL 后的中文恢复提示。

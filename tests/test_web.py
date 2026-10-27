@@ -16,7 +16,8 @@ from fastapi.testclient import TestClient
 
 from web.app import create_app
 from web.jobs import JobManager, TERMINAL, write_json
-from web.pipeline import build_global_id_manager, build_stream_args, run_offline, run_online
+from web.pipeline import (build_global_id_manager, build_stream_args, fit_output_frame,
+                          output_dimensions, run_offline, run_online)
 from web.schemas import TrackingOptions
 from web.worker import Cancelled, Reporter
 from demo_stream import LatestFrameReader
@@ -67,14 +68,22 @@ class ParameterTests(unittest.TestCase):
         self.assertEqual(options.reid_threshold, .35)
         self.assertEqual(options.global_gallery_match, 'adaptive')
         self.assertEqual(options.global_prototype_count, 6)
-        self.assertEqual(options.same_camera_reconnect_distance, 1.)
+        self.assertEqual(options.tracker_max_age_seconds, 2.)
+        self.assertEqual(options.same_camera_reconnect_timeout, 8.)
+        self.assertEqual(options.same_camera_reconnect_distance, .5)
+        self.assertEqual(options.same_camera_short_reconnect_timeout, 3.)
+        self.assertEqual(options.same_camera_short_reconnect_distance, .5)
+        self.assertEqual(options.same_camera_short_reconnect_reid_threshold, .65)
+        self.assertEqual(options.same_camera_reconnect_confirm_threshold, .38)
         self.assertEqual(options.offline_identity_mode, 'streaming')
+        self.assertEqual(options.offline_output_size, '1080p')
 
     def test_all_online_parameters_reach_runtime_objects(self):
         options = TrackingOptions(
             tracker_max_age=47, global_prototype_count=9,
             global_borderline_confirm_frames=21,
-            same_camera_reconnect_distance=1.25).model_dump()
+            same_camera_reconnect_distance=1.25,
+            same_camera_short_reconnect_timeout=17).model_dump()
         args = build_stream_args(['video.mp4'], options)
         manager = build_global_id_manager(args)
         self.assertEqual(args.stream_mode, 'queue')
@@ -83,6 +92,15 @@ class ParameterTests(unittest.TestCase):
         self.assertEqual(manager.prototype_count, 9)
         self.assertEqual(manager.borderline_confirm_frames, 21)
         self.assertEqual(manager.same_camera_reconnect_distance, 1.25)
+        self.assertEqual(manager.same_camera_short_reconnect_timeout, 17)
+
+    def test_output_profile_only_resizes_published_pixels(self):
+        frame = np.zeros((1440, 2560, 3), dtype=np.uint8)
+        self.assertEqual(fit_output_frame(frame, '720p').shape[:2], (720, 1280))
+        self.assertEqual(fit_output_frame(frame, '1080p').shape[:2], (1080, 1920))
+        self.assertIs(fit_output_frame(frame, '1440p'), frame)
+        self.assertIs(fit_output_frame(frame, 'source'), frame)
+        self.assertEqual(output_dimensions({'width': 97, 'height': 65}, 'source'), (98, 66))
 
 
 def pipeline_worker(spec, events, cancel):
@@ -177,6 +195,16 @@ class WebTests(unittest.TestCase):
         for filename, content, code in [('x.txt', b'test', 415), ('x.mp4', b'', 400)]:
             self.assertEqual(self.client.post('/api/uploads', params={'filename':filename}, content=content,
                                               headers=self.headers).status_code, code)
+        preview = self.client.get(f'/api/uploads/{uid}/frame.jpg')
+        self.assertEqual(preview.status_code, 200, preview.text)
+        self.assertTrue(preview.content.startswith(b'\xff\xd8'))
+        self.assertEqual(
+            self.client.get('/api/uploads/' + 'f' * 32 + '/frame.jpg').status_code, 404
+        )
+        reusable = self.client.get('/api/uploads').json()['uploads']
+        self.assertEqual(reusable[0]['id'], uid)
+        self.assertEqual(reusable[0]['name'], 'x.avi')
+        self.assertNotIn('path', reusable[0])
 
     def test_missing_and_duplicate_uploads(self):
         for ids, code in [([],422), (['../a'],400), (['a'*32],404), (['a'*32,'a'*32],422)]:
@@ -205,10 +233,16 @@ class WebTests(unittest.TestCase):
         self.assertEqual(job['processed_frames'],27)
         self.assertEqual(job['offline_workers'],1)
         self.assertEqual(job['identity_count'],0)  # 10-frame clips end before the 1 s GID delay.
-        self.assertEqual(len(job['artifacts']),8)
+        self.assertEqual(len(job['artifacts']),7)
+        self.assertIn('global_decisions.jsonl', {item['name'] for item in job['artifacts']})
+        tracks_path = self.root/f'data/jobs/{job_id}/artifacts/tracks.jsonl'
+        first_track = json.loads(tracks_path.read_text(encoding='utf-8').splitlines()[0])
+        self.assertIn('feature_quality_reason', first_track)
         mapping=self.client.get(f'/api/jobs/{job_id}/artifacts/id_mapping.json').json()
         self.assertEqual(mapping['identity_mode'],'terminal_compatible')
-        self.assertEqual(mapping['timing_mode'],'capture_wall_clock')
+        self.assertEqual(mapping['timing_mode'],'media_time')
+        self.assertEqual(mapping['output_profile'],'1080p')
+        self.assertEqual(mapping['bbox_coordinate_space'],'source')
         self.assertEqual(mapping['stream_mode'],'queue')
         self.assertEqual(mapping['stream_queue_size'],2)
         self.assertEqual(mapping['frame_index_base'],1)
@@ -218,10 +252,15 @@ class WebTests(unittest.TestCase):
             frame=self.client.get(f'/api/jobs/{job_id}/cameras/{i}/frame.jpg')
             self.assertEqual(frame.status_code,200)
             self.assertTrue(frame.content.startswith(b'\xff\xd8'))
-            cap=cv2.VideoCapture(str(self.root/f'data/jobs/{job_id}/artifacts/camera-{i+1}.avi'))
+            cap=cv2.VideoCapture(str(self.root/f'data/jobs/{job_id}/artifacts/camera-{i+1}.mp4'))
             self.assertEqual(int(cap.get(cv2.CAP_PROP_FRAME_COUNT)),8+i)
             self.assertEqual(int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)),160+i*32)
             cap.release()
+        overview=cv2.VideoCapture(str(self.root/f'data/jobs/{job_id}/artifacts/tracking.mp4'))
+        self.assertEqual(int(overview.get(cv2.CAP_PROP_FRAME_COUNT)),10)
+        self.assertEqual((int(overview.get(cv2.CAP_PROP_FRAME_WIDTH)),
+                          int(overview.get(cv2.CAP_PROP_FRAME_HEIGHT))),(1920,1080))
+        overview.release()
         replay=self.client.get(f'/api/jobs/{job_id}/cameras/0/replay.mjpeg')
         self.assertEqual(replay.status_code,200)
         self.assertEqual(replay.content.count(b'Content-Type: image/jpeg'),8)
@@ -265,6 +304,9 @@ class LifecycleTests(unittest.TestCase):
                 self.assertTrue(open_preview.read(2).startswith(b'\xff\xd8'))
             self.assertTrue((directory/'previews/0-2.jpg').is_file())
             self.assertEqual(reporter.state['cameras'][0]['preview_version'], 2)
+            reporter.prune_previews()
+            self.assertFalse(first.exists())
+            self.assertTrue((directory/'previews/0-2.jpg').is_file())
 
     def test_ffmpeg_timeouts_are_passed_during_open(self):
         reader=LatestFrameReader('rtsp://camera/live',0,stream_timeout_ms=1234)
@@ -273,6 +315,26 @@ class LifecycleTests(unittest.TestCase):
         args=capture.call_args.args
         self.assertEqual(args[1],cv2.CAP_FFMPEG)
         self.assertEqual(args[2],[cv2.CAP_PROP_OPEN_TIMEOUT_MSEC,1234,cv2.CAP_PROP_READ_TIMEOUT_MSEC,1234])
+
+    def test_file_reader_uses_media_time_not_inference_wall_time(self):
+        with tempfile.TemporaryDirectory(prefix='mtmc-clock-test-') as directory:
+            path = Path(directory) / 'clock.avi'
+            video(path, count=4)
+            reader = LatestFrameReader(
+                str(path), 0, stream_mode='queue', queue_size=0, clock_origin=100.0)
+            reader.start()
+            reader.thread.join(timeout=3)
+            timestamps = []
+            while True:
+                ok, _, timestamp, _ = reader.read()
+                if not ok:
+                    break
+                timestamps.append(timestamp)
+            reader.stop()
+        self.assertEqual(len(timestamps), 4)
+        self.assertAlmostEqual(timestamps[0], 100.0, places=2)
+        self.assertTrue(all(a < b for a, b in zip(timestamps, timestamps[1:])))
+        self.assertAlmostEqual(timestamps[-1] - timestamps[0], 3 / 25, places=2)
 
     def test_reader_reopens_failed_network_capture(self):
         from unittest.mock import Mock
@@ -334,6 +396,27 @@ class LifecycleTests(unittest.TestCase):
             manager=JobManager(root,worker=sleeping_worker)
             try:self.assertEqual(manager.get(job_id)['status'],'failed')
             finally:manager.close()
+
+    def test_stale_uploads_and_failed_jobs_are_cleaned_while_idle(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            upload_id, job_id = 'b'*32, 'c'*32
+            (root/'uploads').mkdir()
+            (root/'jobs'/job_id).mkdir(parents=True)
+            source = root/'uploads'/f'{upload_id}.mp4'
+            source.write_bytes(b'old')
+            write_json(root/'uploads'/f'{upload_id}.json', {
+                'id': upload_id, 'suffix': '.mp4', 'created_at': time.time()-7200})
+            write_json(root/'jobs'/job_id/'job.json', {
+                'id': job_id, 'status': 'failed', 'finished_at': time.time()-7200})
+            with patch.dict('os.environ', {
+                    'MTMC_UPLOAD_RETENTION_HOURS': '1',
+                    'MTMC_FAILED_JOB_RETENTION_HOURS': '1'}):
+                manager = JobManager(root, worker=sleeping_worker)
+                manager.close()
+            self.assertFalse(source.exists())
+            self.assertFalse((root/'uploads'/f'{upload_id}.json').exists())
+            self.assertFalse((root/'jobs'/job_id).exists())
 
     def test_offline_checks_cancellation_before_decoding(self):
         with tempfile.TemporaryDirectory() as root:

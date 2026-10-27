@@ -136,6 +136,65 @@ def create_app(data_root=None, worker=None, max_upload_bytes=None):
             path.unlink(missing_ok=True)
             raise
 
+    @app.get('/api/uploads')
+    def uploads():
+        """List recent reusable uploads without exposing local filesystem paths."""
+        results = []
+        upload_dir = root / 'uploads'
+        for metadata_path in sorted(
+            upload_dir.glob('*.json'), key=lambda value: value.stat().st_mtime,
+            reverse=True
+        )[:200]:
+            try:
+                metadata = json.loads(metadata_path.read_text(encoding='utf-8'))
+                upload_id = metadata['id']
+                suffix = metadata['suffix']
+                path = upload_dir / f'{upload_id}{suffix}'
+                if not valid_id(upload_id) or suffix not in EXTENSIONS or not path.is_file():
+                    continue
+                results.append({key: metadata[key] for key in (
+                    'id', 'name', 'suffix', 'size', 'created_at'
+                )})
+            except (OSError, KeyError, ValueError, TypeError):
+                continue
+        return {'uploads': results}
+
+    @app.get('/api/uploads/{upload_id}/frame.jpg')
+    def upload_frame(upload_id: str):
+        """Decode one server-side frame for pre-tracking region selection."""
+        if not valid_id(upload_id):
+            raise HTTPException(404, '上传视频不存在。')
+        try:
+            metadata = json.loads(
+                (root / 'uploads' / f'{upload_id}.json').read_text(encoding='utf-8')
+            )
+            if metadata['suffix'] not in EXTENSIONS:
+                raise ValueError()
+            path = root / 'uploads' / (upload_id + metadata['suffix'])
+            if not path.is_file():
+                raise ValueError()
+        except (OSError, KeyError, ValueError):
+            raise HTTPException(404, '上传视频不存在。') from None
+        import cv2
+        capture = cv2.VideoCapture(str(path))
+        try:
+            ok, frame = capture.read()
+        finally:
+            capture.release()
+        if not ok or frame is None:
+            raise HTTPException(422, '无法从视频读取预览画面，请检查视频编码。')
+        height, width = frame.shape[:2]
+        if width > 1280:
+            target_height = max(1, round(height * 1280 / width))
+            frame = cv2.resize(frame, (1280, target_height), interpolation=cv2.INTER_AREA)
+        encoded, content = cv2.imencode('.jpg', frame, [cv2.IMWRITE_JPEG_QUALITY, 88])
+        if not encoded:
+            raise HTTPException(500, '无法生成视频预览画面。')
+        return Response(
+            content.tobytes(), media_type='image/jpeg',
+            headers={'Cache-Control': 'no-store'}
+        )
+
     def create_job(mode, sources, names, options):
         try:
             return app.state.manager.create(mode, sources, names, options.model_dump())
@@ -352,7 +411,11 @@ def create_app(data_root=None, worker=None, max_upload_bytes=None):
 
     @app.get('/api/jobs/{job_id}/cameras/{camera_id}/replay.mjpeg')
     async def replay(job_id: str, camera_id: int, request: Request):
-        path = artifact_path(job_id, f'camera-{camera_id + 1}.avi')
+        current = get_job(job_id)
+        names = {artifact['name'] for artifact in current['artifacts']}
+        mp4_name = f'camera-{camera_id + 1}.mp4'
+        legacy_name = f'camera-{camera_id + 1}.avi'
+        path = artifact_path(job_id, mp4_name if mp4_name in names else legacy_name)
 
         async def frames():
             import cv2

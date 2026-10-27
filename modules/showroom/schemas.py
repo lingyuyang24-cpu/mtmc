@@ -1,5 +1,6 @@
 from datetime import datetime
 import re
+from typing import Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from modules.showroom.geometry import polygon_valid
@@ -110,3 +111,66 @@ class RoleSet(Strict):
     run_id: str = Field(pattern=r"^[a-f0-9]{32}$")
     global_id: int = Field(ge=1)
     role: str = Field(pattern=r"^(visitor|staff|unknown)$")
+
+
+class TrajectoryCreate(Strict):
+    job_id: str = Field(pattern=r"^[a-f0-9]{32}$")
+    layout_version: int | None = Field(default=None, ge=1)
+
+
+class TrajectoryVideo(Strict):
+    upload_id: str = Field(pattern=r"^[a-f0-9]{32}$")
+    camera_id: int = Field(ge=0, le=10000)
+
+
+class VideoRegion(Strict):
+    id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,48}$")
+    name: str = Field(min_length=1, max_length=80)
+    camera_id: int = Field(ge=0, le=10000)
+    color: str = Field(default="#0f766e", pattern=r"^#[0-9A-Fa-f]{6}$")
+    polygon: list[tuple[float, float]] = Field(min_length=3, max_length=64)
+
+    @field_validator("polygon")
+    @classmethod
+    def valid_normalized_polygon(cls, value):
+        if any(not (0 <= point[0] <= 1 and 0 <= point[1] <= 1) for point in value):
+            raise ValueError("区域坐标必须位于视频画面内。")
+        if not polygon_valid(value):
+            raise ValueError("区域不能自交、重合或没有面积。")
+        return value
+
+
+class RegionAnalysisCreate(Strict):
+    min_visit_seconds: float = Field(default=1.0, ge=0.1, le=600)
+    max_gap_seconds: float = Field(default=2.0, ge=0.1, le=10)
+    regions: list[VideoRegion] = Field(default_factory=list, max_length=200)
+
+    @model_validator(mode="after")
+    def unique_regions(self):
+        if len({item.id for item in self.regions}) != len(self.regions):
+            raise ValueError("区域编号不能重复。")
+        return self
+
+
+class TrajectoryWorkflowCreate(Strict):
+    generate_trajectory: bool = True
+    offline_output_size: Literal["720p", "1080p", "1440p", "source"] = "1080p"
+    videos: list[TrajectoryVideo] = Field(min_length=1, max_length=128)
+    region_min_visit_seconds: float = Field(default=1.0, ge=0.1, le=600)
+    region_max_gap_seconds: float = Field(default=2.0, ge=0.1, le=10)
+    regions: list[VideoRegion] = Field(default_factory=list, max_length=200)
+
+    @model_validator(mode="after")
+    def unique_inputs(self):
+        if len({item.upload_id for item in self.videos}) != len(self.videos):
+            raise ValueError("同一个上传视频不能重复使用。")
+        camera_ids = {item.camera_id for item in self.videos}
+        if len(camera_ids) != len(self.videos):
+            raise ValueError("摄像头编号不能重复。")
+        if len({item.id for item in self.regions}) != len(self.regions):
+            raise ValueError("区域编号不能重复。")
+        if self.regions and not self.generate_trajectory:
+            raise ValueError("区域统计需要同时生成轨迹 JSON。")
+        if any(item.camera_id not in camera_ids for item in self.regions):
+            raise ValueError("区域对应的摄像头不在本次上传视频中。")
+        return self

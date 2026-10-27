@@ -65,6 +65,9 @@ class Repository:
           PRIMARY KEY(store,day,run,gid));
         CREATE TABLE IF NOT EXISTS reports(store TEXT,day TEXT,revision INT,fingerprint TEXT,payload TEXT,
           html TEXT,generated REAL, PRIMARY KEY(store,day,revision));
+        CREATE TABLE IF NOT EXISTS trajectory_workflows(store TEXT,run TEXT,layout INT,status TEXT,
+          error TEXT,inputs TEXT,created REAL,updated REAL,generate INT NOT NULL DEFAULT 1,
+          trajectory_mode TEXT NOT NULL DEFAULT 'floorplan', PRIMARY KEY(store,run));
         PRAGMA user_version=1;
         """)
         if "paused" not in {
@@ -74,6 +77,18 @@ class Repository:
                 "ALTER TABLE bindings ADD COLUMN paused INT NOT NULL DEFAULT 0"
             )
             self.db.commit()
+        workflow_columns = {
+            r["name"] for r in self.db.execute("PRAGMA table_info(trajectory_workflows)")
+        }
+        if "generate" not in workflow_columns:
+            self.db.execute(
+                "ALTER TABLE trajectory_workflows ADD COLUMN generate INT NOT NULL DEFAULT 1"
+            )
+        if "trajectory_mode" not in workflow_columns:
+            self.db.execute(
+                "ALTER TABLE trajectory_workflows ADD COLUMN trajectory_mode TEXT NOT NULL DEFAULT 'floorplan'"
+            )
+        self.db.commit()
 
     @contextmanager
     def transaction(self):
@@ -172,7 +187,7 @@ class Repository:
     def bind(self, sid, job):
         self.store(sid)
         if job["mode"] != "online":
-            raise ValueError("一期只绑定在线任务；离线视频需提供绝对起始时间后再扩展。")
+            raise ValueError("实时分析和日报只绑定在线任务；离线任务请使用离线轨迹页。")
         if not self.layouts(sid):
             raise ValueError("请先发布平面图、车辆区域与摄像头标定。")
         valid = {c["id"] for c in job["cameras"]}
@@ -193,6 +208,61 @@ class Repository:
                 (sid,) if sid else (),
             )
             return [dict(r) for r in rows]
+
+    def create_trajectory_workflow(
+        self, sid, run, inputs, status, generate=True, trajectory_mode="video", layout=None
+    ):
+        self.store(sid)
+        now = time.time()
+        with self.transaction() as db:
+            db.execute(
+                """INSERT INTO trajectory_workflows
+                   (store,run,layout,status,error,inputs,created,updated,generate,trajectory_mode)
+                   VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    sid, run, layout, status, None, dumps(inputs), now, now,
+                    int(generate), trajectory_mode,
+                ),
+            )
+        return self.trajectory_workflow(sid, run)
+
+    def trajectory_workflow(self, sid, run):
+        self.store(sid)
+        with self.lock:
+            row = self.db.execute(
+                "SELECT * FROM trajectory_workflows WHERE store=? AND run=?",
+                (sid, run),
+            ).fetchone()
+            if row is None:
+                raise KeyError("离线轨迹任务不存在。")
+            value = dict(row)
+            value["inputs"] = json.loads(value["inputs"])
+            value["generate"] = bool(value["generate"])
+            return value
+
+    def trajectory_workflows(self, sid):
+        self.store(sid)
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT * FROM trajectory_workflows WHERE store=? ORDER BY created DESC LIMIT 50",
+                (sid,),
+            )
+            result = []
+            for row in rows:
+                value = dict(row)
+                value["inputs"] = json.loads(value["inputs"])
+                value["generate"] = bool(value["generate"])
+                result.append(value)
+            return result
+
+    def update_trajectory_workflow(self, sid, run, status, error=None):
+        with self.transaction() as db:
+            if not db.execute(
+                "UPDATE trajectory_workflows SET status=?,error=?,updated=? WHERE store=? AND run=?",
+                (status, error, time.time(), sid, run),
+            ).rowcount:
+                raise KeyError("离线轨迹任务不存在。")
+        return self.trajectory_workflow(sid, run)
 
     def pause(self, sid, run, paused):
         with self.transaction() as db:

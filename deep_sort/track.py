@@ -1,4 +1,7 @@
 # vim: expandtab:ts=4:sw=4
+from collections import deque
+
+import numpy as np
 
 
 class TrackState:
@@ -82,6 +85,9 @@ class Track:
         self._n_init = n_init
         self._max_age = max_age
         self.last_detection_bbox = self.to_tlbr()
+        initial_height = max(0.0, float(self.last_detection_bbox[3] - self.last_detection_bbox[1]))
+        self.detection_heights = deque([initial_height], maxlen=15)
+        self.last_visibility_ratio = 1.0
 
     def to_tlwh(self):
         """Get current position in bounding box format `(top left x, top left y,
@@ -145,6 +151,10 @@ class Track:
         self.last_feature = detection.feature
         self.last_confidence = detection.confidence
         self.last_detection_bbox = detection.to_tlbr()
+        height = max(0.0, float(self.last_detection_bbox[3] - self.last_detection_bbox[1]))
+        expected = float(np.median(self.detection_heights)) if self.detection_heights else height
+        self.last_visibility_ratio = min(1.0, height / max(1.0, expected))
+        self.detection_heights.append(height)
 
         self.hits += 1
         self.time_since_update = 0

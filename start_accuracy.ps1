@@ -10,8 +10,9 @@ $project = $PSScriptRoot
 $videoRoot = 'D:\mtmc\videos\init'
 $outputRoot = Join-Path $project 'videos\output'
 $streams = @(
-    (Join-Path $videoRoot 'view-HC2.mp4')
-    (Join-Path $videoRoot 'view-HC3.mp4')
+    (Join-Path $videoRoot 'ch1.mp4')
+    (Join-Path $videoRoot 'ch2.mp4')
+    (Join-Path $videoRoot 'ch3.mp4')
 )
 
 if (-not (Test-Path -LiteralPath $python -PathType Leaf)) {
@@ -49,6 +50,7 @@ $arguments = @(
     '--encoder-batch-size', '2'
     '--deep-sort-max-cosine-distance', '0.20'
     '--tracker-max-age', '30'
+    '--tracker-max-age-seconds', '2.0'
     '--track-duplicate-containment', '0.85'
     '--track-duplicate-max-cosine-distance', '0.15'
     '--post-nms', 'nms'
@@ -56,8 +58,13 @@ $arguments = @(
     '--tracker-new-track-min-confidence', '0.25'
     '--global-feature-min-confidence', '0.60'
     '--global-feature-min-box-height', '96'
+    '--global-feature-min-box-height-ratio', '0.067'
     '--global-feature-max-occlusion', '0.20'
+    '--global-feature-min-visibility', '0.65'
     '--global-feature-update-max-distance', '0.35'
+    '--global-revalidate-reassign-threshold', '0.35'
+    '--global-revalidate-reassign-margin', '0.06'
+    '--global-revalidate-adapt-threshold', '0.45'
     '--global-reid-threshold', '0.35'
     '--global-reid-strong-threshold', '0.25'
     '--global-reid-margin', '0.02'
@@ -68,12 +75,17 @@ $arguments = @(
     '--global-borderline-confirm-threshold', '0.35'
     '--global-prototype-count', '6'
     '--global-prototype-merge-threshold', '0.15'
-    '--same-camera-reconnect-reid-threshold', '0.50'
+    '--same-camera-reconnect-reid-threshold', '0.40'
     '--same-camera-reconnect-reid-margin', '0.05'
-    '--same-camera-reconnect-timeout', '1800'
-    '--same-camera-reconnect-distance', '1.00'
-    '--same-camera-reconnect-confirm-threshold', '0.50'
+    '--same-camera-short-reconnect-timeout', '3'
+    '--same-camera-short-reconnect-distance', '0.50'
+    '--same-camera-short-reconnect-reid-threshold', '0.65'
+    '--same-camera-reconnect-timeout', '8'
+    '--same-camera-reconnect-distance', '0.50'
+    '--same-camera-reconnect-confirm-threshold', '0.38'
     '--same-camera-reconnect-confirm-ratio', '0.80'
+    '--same-camera-reconnect-probation-windows', '2'
+    '--same-camera-reconnect-retry-seconds', '2.0'
     '--same-camera-conflict-continuity', '5.0'
     '--show-local-id', 'false'
     '--tile-width', '640'

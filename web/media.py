@@ -41,7 +41,7 @@ class VideoReader:
 
 class MP4Writer:
     """不设 fps 滤镜、不抽帧；逐帧编码并在结束后核对写出帧数。"""
-    def __init__(self, path, fps, shape):
+    def __init__(self, path, fps, shape, crf=20):
         import av
         self.path = path
         self.container = av.open(str(path), 'w', format='mp4', options={'movflags': '+faststart'})
@@ -57,7 +57,7 @@ class MP4Writer:
             self.stream.time_base = self.time_base
             self.stream.codec_context.time_base = self.time_base
             self.stream.codec_context.thread_count = 2
-            self.stream.options = {'preset': 'veryfast', 'crf': '20', 'bf': '0'}
+            self.stream.options = {'preset': 'veryfast', 'crf': str(crf), 'bf': '0'}
         except BaseException:
             self.container.close()
             raise

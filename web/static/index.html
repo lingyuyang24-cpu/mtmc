@@ -26,7 +26,7 @@
       <form id="job-form">
         <div class="form-heading"><h2 id="source-title">接入视频流</h2><span class="step">01 / 输入源</span></div>
         <section id="online-panel" aria-labelledby="online-tab"><p class="muted">支持 RTSP、HTTP 和 HTTPS。每个地址对应一个摄像头。</p><div id="streams"></div><button id="add-stream" class="secondary full" type="button">＋ 添加视频流</button></section>
-        <section id="offline-panel" aria-labelledby="offline-tab" hidden><p class="muted">一次选择多个视频，也可继续添加。每个文件视为一个摄像头。</p><label class="upload-zone" id="dropzone"><span class="upload-symbol">↥</span><strong>选择或拖入视频文件</strong><span>MP4 · AVI · MOV · MKV · WEBM · M4V</span><input id="files" type="file" accept=".mp4,.avi,.mov,.mkv,.webm,.m4v" multiple></label><div id="file-list"></div></section>
+        <section id="offline-panel" aria-labelledby="offline-tab" hidden><p class="muted">一次选择多个视频，也可继续添加。每个文件视为一个摄像头。</p><label class="upload-zone" id="dropzone"><span class="upload-symbol">↥</span><strong>选择或拖入视频文件</strong><span>MP4 · AVI · MOV · MKV · WEBM · M4V</span><input id="files" type="file" accept=".mp4,.avi,.mov,.mkv,.webm,.m4v" multiple></label><div id="file-list"></div><div class="field"><label for="offline-output-size">生成视频清晰度<small>只影响结果视频，检测和匹配始终使用原画</small></label><select id="offline-output-size" data-option="offline_output_size" data-type="string"><option value="720p">流畅 · 最高 1280×720（文件较小）</option><option value="1080p" selected>清晰 · 最高 1920×1080（推荐）</option><option value="1440p">超清 · 最高 2560×1440（文件较大）</option><option value="source">各路原画 · 保持源分辨率（文件最大）</option></select></div></section>
         <details class="parameters" open>
           <summary>追踪参数 <span>02 / 高准确率</span></summary>
           <div class="parameter-toolbar"><p>默认值已与 <code>start_accuracy.ps1</code> 对齐。</p><button id="accuracy-preset" class="text-button" type="button">恢复推荐值</button></div>
@@ -42,6 +42,7 @@
             <summary>本地轨迹质量 <span>通用</span></summary>
             <div class="field"><label for="deep-sort-distance">Deep SORT 外观距离</label><input id="deep-sort-distance" data-option="deep_sort_max_cosine_distance" type="number" min="0.01" max="2" step="0.01" value="0.20"></div>
             <div class="field"><label for="tracker-max-age">轨迹最大丢失帧数</label><input id="tracker-max-age" data-option="tracker_max_age" data-type="int" type="number" min="1" max="600" step="1" value="30"></div>
+            <div class="field"><label for="tracker-max-age-seconds">轨迹最大丢失秒数<small>按真实帧时间换算；0 使用帧数</small></label><input id="tracker-max-age-seconds" data-option="tracker_max_age_seconds" type="number" min="0" max="30" step="0.1" value="2.0"></div>
             <div class="field"><label for="nms-overlap">NMS 最大重叠</label><input id="nms-overlap" data-option="nms_max_overlap" type="number" min="0" max="1" step="0.01" value="0.35"></div>
             <div class="field"><label for="new-track-confidence">新轨迹最低置信度</label><input id="new-track-confidence" data-option="tracker_new_track_min_confidence" type="number" min="0" max="1" step="0.05" value="0.25"></div>
             <div class="field"><label for="duplicate-containment">重复框包含比例</label><input id="duplicate-containment" data-option="track_duplicate_containment" type="number" min="0" max="1" step="0.01" value="0.85"></div>
@@ -66,27 +67,37 @@
             <div class="field"><label for="borderline-threshold">临界确认阈值</label><input id="borderline-threshold" data-option="global_borderline_confirm_threshold" type="number" min="0.01" max="2" step="0.01" value="0.35"></div>
             <div class="field"><label for="feature-confidence">入库最低置信度</label><input id="feature-confidence" data-option="global_feature_min_confidence" type="number" min="0" max="1" step="0.05" value="0.60"></div>
             <div class="field"><label for="feature-box-height">入库最小框高</label><input id="feature-box-height" data-option="global_feature_min_box_height" data-type="int" type="number" min="1" max="4096" step="1" value="96"></div>
+            <div class="field"><label for="feature-box-height-ratio">低分辨率框高比例<small>按画面高度缩放像素下限</small></label><input id="feature-box-height-ratio" data-option="global_feature_min_box_height_ratio" type="number" min="0" max="1" step="0.001" value="0.067"></div>
             <div class="field"><label for="feature-occlusion">最大遮挡比例</label><input id="feature-occlusion" data-option="global_feature_max_occlusion" type="number" min="0" max="1" step="0.05" value="0.20"></div>
+            <div class="field"><label for="feature-visibility">最低可见比例<small>检测框突然缩短时禁止入库</small></label><input id="feature-visibility" data-option="global_feature_min_visibility" type="number" min="0" max="1" step="0.05" value="0.65"></div>
             <div class="field"><label for="feature-update-distance">图库更新距离上限</label><input id="feature-update-distance" data-option="global_feature_update_max_distance" type="number" min="0.01" max="2" step="0.01" value="0.35"></div>
+            <div class="field"><label for="reassign-threshold">纠错候选阈值</label><input id="reassign-threshold" data-option="global_revalidate_reassign_threshold" type="number" min="0.01" max="2" step="0.01" value="0.35"></div>
+            <div class="field"><label for="reassign-margin">纠错领先距离</label><input id="reassign-margin" data-option="global_revalidate_reassign_margin" type="number" min="0.01" max="1" step="0.01" value="0.06"></div>
+            <div class="field"><label for="adapt-threshold">可疑视角入库上限</label><input id="adapt-threshold" data-option="global_revalidate_adapt_threshold" type="number" min="0.01" max="2" step="0.01" value="0.45"></div>
           </details>
 
           <details class="parameter-group streaming-only">
             <summary>同摄像头断轨重连 <span>直接 GID</span></summary>
             <div class="field"><label for="reconnect-enabled">启用重连</label><select id="reconnect-enabled" data-option="same_camera_reconnect" data-type="bool"><option value="true" selected>启用</option><option value="false">关闭</option></select></div>
-            <div class="field"><label for="reconnect-timeout">身份保留秒数</label><input id="reconnect-timeout" data-option="same_camera_reconnect_timeout" type="number" min="0" max="86400" step="1" value="1800"></div>
-            <div class="field"><label for="reconnect-distance">位置移动比例上限</label><input id="reconnect-distance" data-option="same_camera_reconnect_distance" type="number" min="0" max="10" step="0.05" value="1.00"></div>
-            <div class="field"><label for="reconnect-reid">重连外观阈值</label><input id="reconnect-reid" data-option="same_camera_reconnect_reid_threshold" type="number" min="0.01" max="2" step="0.01" value="0.50"></div>
+            <div class="field"><label for="reconnect-timeout">身份保留秒数</label><input id="reconnect-timeout" data-option="same_camera_reconnect_timeout" type="number" min="0" max="86400" step="1" value="8"></div>
+            <div class="field"><label for="reconnect-distance">位置移动比例上限</label><input id="reconnect-distance" data-option="same_camera_reconnect_distance" type="number" min="0" max="10" step="0.05" value="0.50"></div>
+            <div class="field"><label for="reconnect-reid">重连候选外观上限</label><input id="reconnect-reid" data-option="same_camera_reconnect_reid_threshold" type="number" min="0.01" max="2" step="0.01" value="0.40"></div>
             <div class="field"><label for="reconnect-margin">重连候选差距</label><input id="reconnect-margin" data-option="same_camera_reconnect_reid_margin" type="number" min="0" max="1" step="0.01" value="0.05"></div>
+            <div class="field"><label for="short-reconnect-timeout">短遮挡时限（秒）</label><input id="short-reconnect-timeout" data-option="same_camera_short_reconnect_timeout" type="number" min="0" max="300" step="0.5" value="3"></div>
+            <div class="field"><label for="short-reconnect-distance">短遮挡位置比例</label><input id="short-reconnect-distance" data-option="same_camera_short_reconnect_distance" type="number" min="0" max="10" step="0.05" value="0.50"></div>
+            <div class="field"><label for="short-reconnect-reid">短遮挡候选外观上限</label><input id="short-reconnect-reid" data-option="same_camera_short_reconnect_reid_threshold" type="number" min="0.01" max="2" step="0.01" value="0.65"></div>
             <div class="field"><label for="reconnect-frames">重连确认帧数</label><input id="reconnect-frames" data-option="same_camera_reconnect_confirm_frames" data-type="int" type="number" min="1" max="300" step="1" value="10"></div>
             <div class="field"><label for="reconnect-ratio">重连支持比例</label><input id="reconnect-ratio" data-option="same_camera_reconnect_confirm_ratio" type="number" min="0.01" max="1" step="0.01" value="0.80"></div>
-            <div class="field"><label for="reconnect-confirm-threshold">重连确认阈值</label><input id="reconnect-confirm-threshold" data-option="same_camera_reconnect_confirm_threshold" type="number" min="0.01" max="2" step="0.01" value="0.50"></div>
+            <div class="field"><label for="reconnect-confirm-threshold">重连严格确认阈值</label><input id="reconnect-confirm-threshold" data-option="same_camera_reconnect_confirm_threshold" type="number" min="0.01" max="2" step="0.01" value="0.38"></div>
+            <div class="field"><label for="reconnect-probation">重连试用窗口</label><input id="reconnect-probation" data-option="same_camera_reconnect_probation_windows" data-type="int" type="number" min="1" max="20" step="1" value="2"></div>
+            <div class="field"><label for="reconnect-retry">失败后重试等待（秒）<small>清晰后允许重新匹配原 GID</small></label><input id="reconnect-retry" data-option="same_camera_reconnect_retry_seconds" type="number" min="0" max="30" step="0.5" value="2.0"></div>
             <div class="field"><label for="conflict-continuity">同镜冲突连续性（秒）</label><input id="conflict-continuity" data-option="same_camera_conflict_continuity" type="number" min="0" max="300" step="0.5" value="5.0"></div>
           </details>
 
           <details id="offline-concurrency" class="parameter-group offline-only" data-mode="offline" hidden>
             <summary>离线融合与性能 <span>离线</span></summary>
             <div class="field"><label for="offline-identity-mode">GID 生成方式<small>推荐直接使用终端匹配链路</small></label><select id="offline-identity-mode" data-option="offline_identity_mode" data-type="string"><option value="streaming" selected>直接 GID（推荐）</option><option value="posthoc">两阶段融合（旧版）</option></select></div>
-            <p id="offline-mode-help" class="muted">使用与 start_accuracy.ps1 相同的 queue=2、采集时间轴和 GlobalIDManager，预览与输出直接显示 GID。</p>
+            <p id="offline-mode-help" class="muted">使用与 start_accuracy.ps1 相同的 queue=2、媒体时间轴和 GlobalIDManager，预览与输出直接显示 GID。</p>
             <div class="field posthoc-only" hidden><label for="min-frames">身份融合最少特征帧</label><input id="min-frames" data-option="min_reid_frames" data-type="int" type="number" min="1" max="64" value="10"></div>
             <div class="field posthoc-only" hidden><label for="offline-gallery-size">代表特征图库容量</label><input id="offline-gallery-size" data-option="offline_gallery_size" data-type="int" type="number" min="1" max="256" value="32"></div>
             <div class="field posthoc-only" hidden><label for="offline-gallery-match">图库匹配策略</label><select id="offline-gallery-match" data-option="offline_gallery_match" data-type="string"><option>pairwise</option><option selected>bidirectional</option></select></div>

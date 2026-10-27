@@ -117,7 +117,7 @@ class ParallelOfflineTests(unittest.TestCase):
             self.assertEqual(len(frames), count)
             for frame_id, frame in enumerate(frames):
                 self.assertAlmostEqual(float(frame.pts*frame.time_base),self.stamp(frame_id),places=4)
-            self.assertTrue((directory/f'artifacts/camera-{camera_id+1}.avi').is_file())
+            self.assertFalse((directory/f'artifacts/camera-{camera_id+1}.avi').exists())
 
     def test_serial_and_parallel_have_same_mapping_logs_and_pixels(self):
         outputs = []
@@ -153,7 +153,7 @@ class ParallelOfflineTests(unittest.TestCase):
 
         with patch('web.pipeline.MP4Writer', BarrierWriter):
             run_offline(spec,None,None,reporter,model_factory=lambda:(Detector(),Encoder()))
-        self.assertEqual(len(reporter.artifacts()),8)
+        self.assertEqual(len(reporter.artifacts()),6)
 
     def test_cancel_stops_running_and_queued_videos(self):
         spec, reporter = self.setup_job('cancel')

@@ -4,9 +4,9 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>MTMC · 展车分析</title>
-<link rel="stylesheet" href="/static/style.css?v=1.0.1">
+<link rel="stylesheet" href="/static/style.css?v=1.5.0">
 <link rel="stylesheet" href="/ui/module-nav.css?v=1">
-<script src="/static/app.js?v=module-nav-1" defer>
+<script src="/static/app.js?v=trajectory-quality-5" defer>
 </script>
 </head>
 <body>
@@ -62,6 +62,7 @@
 </form>
   <nav class="tabs" aria-label="分析工作区">
 <button data-tab="overview" class="selected">实时概览</button>
+<button data-tab="trajectories">离线轨迹</button>
 <button data-tab="configure">平面图与标定</button>
 <button data-tab="reports">每日报告</button>
 </nav>
@@ -117,6 +118,89 @@
 </table>
 </div>
 </section>
+  </section>
+  <section id="trajectories" class="tab-panel" hidden>
+    <div class="two-columns trajectory-columns">
+      <section class="panel">
+        <div class="section-title">
+          <div>
+            <p class="eyebrow">OFFLINE VIDEO TRAJECTORY</p>
+            <h2>人物完整轨迹</h2>
+            <p class="muted">离线追踪完成后按摄像头统一生成，不需要平面图或标定。</p>
+          </div>
+          <span id="trajectory-count" class="pill">尚未载入</span>
+        </div>
+        <div id="trajectory-maps" class="trajectory-map-grid">
+          <article class="trajectory-camera-card">
+            <h3>尚未载入轨迹</h3>
+            <div class="canvas-wrap">
+              <canvas id="trajectory-map" width="1000" height="650" aria-label="离线人物视频轨迹图"></canvas>
+            </div>
+          </article>
+        </div>
+        <p id="trajectory-hint" class="muted">上传视频并开始处理，完成后将在这里按摄像头显示轨迹。</p>
+      </section>
+      <section class="panel">
+        <p class="eyebrow">UPLOAD · TRACK · DRAW</p>
+        <h2>上传视频并自动生成</h2>
+        <p class="muted">直接上传多路视频。系统完成检测与 GID 匹配后，可按每路视频画面生成轨迹。</p>
+        <label class="file-button trajectory-file-button">选择离线视频
+          <input id="trajectory-videos" type="file" accept=".mp4,.avi,.mov,.mkv,.webm,.m4v" multiple>
+        </label>
+        <div id="trajectory-video-list" class="stack"><p class="muted">尚未选择视频。</p></div>
+        <label>生成视频清晰度
+          <select id="trajectory-output-size">
+            <option value="720p">流畅 · 最高 1280×720（文件较小）</option>
+            <option value="1080p" selected>清晰 · 最高 1920×1080（推荐）</option>
+            <option value="1440p">超清 · 最高 2560×1440（文件较大）</option>
+            <option value="source">各路原画 · 保持源分辨率（文件最大）</option>
+          </select>
+        </label>
+        <label class="check-row"><input id="generate-trajectory-option" type="checkbox" checked>处理完成后生成轨迹图</label>
+        <label class="check-row"><input id="annotate-regions-option" type="checkbox">处理前标注统计区域</label>
+        <div id="trajectory-region-setup" class="pretrack-region-setup" hidden>
+          <p class="note">在每路视频预览画面上按住鼠标拖动，即可框出矩形统计区域。可以拖出多个区域；拖动进度条可换一帧再标注，区域坐标不会改变。</p>
+          <div class="region-fields">
+            <label>有效进入时长（秒）<input id="region-min-visit" type="number" min="0.1" max="600" step="0.1" value="1.0"></label>
+            <label>断检上限（秒）<input id="region-max-gap" type="number" min="0.1" max="10" step="0.1" value="2.0"></label>
+          </div>
+        </div>
+        <div class="actions">
+          <button id="start-trajectory-workflow">开始离线处理</button>
+          <button id="stop-trajectory-workflow" class="secondary" hidden>停止任务</button>
+        </div>
+        <progress id="trajectory-progress" max="100" value="0" hidden></progress>
+        <p id="trajectory-workflow-status" class="note">请选择视频，并核对每个视频对应的摄像头编号。</p>
+        <details>
+          <summary>使用已经完成的离线任务</summary>
+          <p class="muted">可以直接从已有结果生成视频轨迹，不会重新运行追踪模型。平面图轨迹仍可选择已有标定布局生成。</p>
+          <label>已完成离线任务<select id="trajectory-jobs"><option value="">尚未读取任务</option></select></label>
+          <label>平面图标定方案（可选）<select id="trajectory-layouts"><option value="">不使用平面图</option></select></label>
+          <div class="actions">
+            <button id="refresh-trajectory-jobs" class="secondary">刷新任务</button>
+            <button id="generate-trajectory">同步所选任务到离线轨迹</button>
+          </div>
+        </details>
+        <hr>
+        <h3>已生成轨迹</h3>
+        <label>轨迹文件<select id="trajectory-files"><option value="">尚未生成</option></select></label>
+        <div class="actions">
+          <button id="load-trajectory" class="secondary">加载显示</button>
+          <a id="download-trajectory" class="file-button" hidden>下载 JSON</a>
+        </div>
+        <label>显示人物<select id="trajectory-gid"><option value="all">全部 GID</option></select></label>
+        <div id="trajectory-summary" class="note">轨迹以 run_id + GID 为身份范围；不同摄像头和断检后的轨迹分段绘制。</div>
+        <details id="trajectory-region-panel" hidden open>
+          <summary>区域停留统计</summary>
+          <p class="muted">区域已在处理前随任务保存。系统使用检测框底边中心判断人物是否进入区域。</p>
+          <div id="trajectory-region-list" class="stack region-list"><p class="muted">本次任务没有区域。</p></div>
+          <div class="actions">
+            <a id="download-region-analysis" class="file-button" hidden>下载统计 JSON</a>
+          </div>
+          <div id="trajectory-region-results"><p class="muted">轨迹处理完成后自动显示人数和停留时间。</p></div>
+        </details>
+      </section>
+    </div>
   </section>
   <section id="configure" class="tab-panel" hidden>
     <section class="panel">

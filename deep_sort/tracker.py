@@ -51,6 +51,15 @@ class Tracker:
         self.tracks = []
         self._next_id = 1
 
+    def set_max_age(self, max_age):
+        """Update the miss budget for existing and future tracks."""
+        max_age = int(max_age)
+        if max_age < 1:
+            raise ValueError('max_age must be positive.')
+        self.max_age = max_age
+        for track in self.tracks:
+            track._max_age = max_age
+
     def predict(self):
         """Propagate track state distributions one time step forward.
 

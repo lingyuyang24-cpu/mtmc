@@ -75,44 +75,59 @@ def configure_ffmpeg_low_latency(args):
     os.environ['OPENCV_FFMPEG_CAPTURE_OPTIONS'] = '|'.join(options)
 
 
-def reid_feature_quality(frame, bbox, confidence, args, track_hits, other_boxes=()):
+def reid_feature_quality_details(frame, bbox, confidence, args, track_hits,
+                                 other_boxes=(), visibility_ratio=1.0):
     if confidence is None or float(confidence) < args.global_feature_min_confidence:
-        return 0.0
+        return 0.0, 'low_confidence'
     if int(track_hits) < args.global_feature_min_track_hits:
-        return 0.0
+        return 0.0, 'young_track'
 
     frame_h, frame_w = frame.shape[:2]
     x1, y1, x2, y2 = [int(v) for v in bbox]
     width = x2 - x1
     height = y2 - y1
-    if width <= 0 or height < args.global_feature_min_box_height:
-        return 0.0
+    ratio_limit = float(getattr(args, 'global_feature_min_box_height_ratio', 0.0))
+    scaled_height = (frame_h * ratio_limit if ratio_limit > 0
+                     else float(args.global_feature_min_box_height))
+    effective_min_height = min(float(args.global_feature_min_box_height), scaled_height)
+    if width <= 0 or height < effective_min_height:
+        return 0.0, 'small_box'
     area_ratio = float(width * height) / max(1.0, float(frame_w * frame_h))
     if area_ratio < args.global_feature_min_area_ratio:
-        return 0.0
+        return 0.0, 'small_area'
+    if (not np.isfinite(visibility_ratio) or
+            visibility_ratio < args.global_feature_min_visibility):
+        return 0.0, 'partial_visibility'
 
     for other in other_boxes:
         ox1, oy1, ox2, oy2 = other
         intersection = max(0, min(x2, ox2) - max(x1, ox1)) * max(
             0, min(y2, oy2) - max(y1, oy1))
         if intersection / float(width * height) > args.global_feature_max_occlusion:
-            return 0.0
+            return 0.0, 'person_occlusion'
 
     margin = args.global_feature_border_margin
     if margin > 0 and (
         x1 <= margin or y1 <= margin or
         x2 >= frame_w - 1 - margin or y2 >= frame_h - 1 - margin
     ):
-        return 0.0
+        return 0.0, 'frame_border'
 
     if args.global_feature_min_blur > 0:
         crop = frame[max(0, y1):min(frame_h, y2), max(0, x1):min(frame_w, x2)]
         if crop.size == 0:
-            return 0.0
+            return 0.0, 'empty_crop'
         gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
         if float(cv2.Laplacian(gray, cv2.CV_64F).var()) < args.global_feature_min_blur:
-            return 0.0
-    return float(confidence)
+            return 0.0, 'blur'
+    return float(confidence) * min(1.0, float(visibility_ratio)), 'accepted'
+
+
+def reid_feature_quality(frame, bbox, confidence, args, track_hits, other_boxes=(),
+                         visibility_ratio=1.0):
+    return reid_feature_quality_details(
+        frame, bbox, confidence, args, track_hits, other_boxes,
+        visibility_ratio)[0]
 
 
 def suppress_duplicate_tracks(tracks, containment_threshold=.85,
@@ -170,7 +185,8 @@ class LatestFrameReader(object):
         stream_timeout_ms=3000,
         queue_max_bytes=0,
         queue_overflow='block',
-        frame_observer=None
+        frame_observer=None,
+        clock_origin=None
     ):
         self.source = source
         self.open_source = source
@@ -186,6 +202,7 @@ class LatestFrameReader(object):
         self.queue_overflow = queue_overflow
         self.queue_max_bytes = int(queue_max_bytes)
         self.frame_observer = frame_observer
+        self.clock_origin = time.time() if clock_origin is None else float(clock_origin)
         self.queue_bytes = 0
         self.skipped_frames = 0
         self.last_consumed_seq = 0
@@ -230,11 +247,12 @@ class LatestFrameReader(object):
                 cap.set(cv2.CAP_PROP_READ_TIMEOUT_MSEC, self.stream_timeout_ms)
         return cap
 
-    def _store_frame(self, frame):
+    def _store_frame(self, frame, timestamp=None):
         with self.condition:
             self.seq += 1
-            item = (frame, time.time(), self.seq)
-            self.last_capture_time = item[1]
+            captured_at = time.time()
+            item = (frame, captured_at if timestamp is None else float(timestamp), self.seq)
+            self.last_capture_time = captured_at
             if self.frame_observer is not None:
                 self.frame_observer(*item)
             if self.stream_mode == 'queue':
@@ -265,6 +283,9 @@ class LatestFrameReader(object):
     def _run(self):
         cap = None
         next_read_time = time.monotonic()
+        file_frame_index = 0
+        file_loop_offset = 0.0
+        last_file_pts = None
         try:
             while not self.stopped:
                 if cap is None:
@@ -298,7 +319,20 @@ class LatestFrameReader(object):
                     cap = None
                     time.sleep(self.retry_interval)
                     continue
-                self._store_frame(frame)
+                frame_timestamp = None
+                if self.is_file:
+                    raw_pts = float(cap.get(cv2.CAP_PROP_POS_MSEC) or 0.0) / 1000.0
+                    if not np.isfinite(raw_pts) or raw_pts < 0:
+                        raw_pts = (file_frame_index / self.fps) if self.fps > 0 else float(file_frame_index)
+                    interval = 1.0 / self.fps if self.fps > 0 else 0.0
+                    if last_file_pts is not None and raw_pts + max(interval, 1e-3) < last_file_pts:
+                        file_loop_offset += last_file_pts + interval
+                    elif last_file_pts is not None and raw_pts <= last_file_pts:
+                        raw_pts = last_file_pts + (interval if interval > 0 else 1.0)
+                    last_file_pts = raw_pts
+                    file_frame_index += 1
+                    frame_timestamp = self.clock_origin + file_loop_offset + raw_pts
+                self._store_frame(frame, frame_timestamp)
         finally:
             if cap is not None:
                 cap.release()
@@ -306,8 +340,10 @@ class LatestFrameReader(object):
                 self.stopped = True
                 self.condition.notify_all()
 
-    def read(self):
+    def read(self, wait=False):
         with self.condition:
+            if wait and self.stream_mode == 'queue':
+                self.condition.wait_for(lambda: self.queue or self.stopped)
             if self.stream_mode == 'queue' and self.queue:
                 frame, timestamp, seq = self.queue.popleft()
                 self.queue_bytes -= frame.nbytes
@@ -339,6 +375,8 @@ class CameraTracker(object):
         self.detector = detector
         self.encoder = encoder
         self.args = args
+        self.last_timestamp = None
+        self.frame_intervals = deque(maxlen=15)
         metric = nn_matching.NearestNeighborDistanceMetric(
             'cosine',
             args.deep_sort_max_cosine_distance,
@@ -351,7 +389,17 @@ class CameraTracker(object):
             new_track_min_confidence=args.tracker_new_track_min_confidence
         )
 
-    def process(self, frame):
+    def process(self, frame, timestamp=None):
+        if timestamp is not None and np.isfinite(timestamp):
+            timestamp = float(timestamp)
+            if self.last_timestamp is not None and timestamp > self.last_timestamp:
+                self.frame_intervals.append(timestamp - self.last_timestamp)
+            self.last_timestamp = timestamp
+            if self.args.tracker_max_age_seconds > 0 and self.frame_intervals:
+                interval = float(np.median(self.frame_intervals))
+                if interval > 1e-6:
+                    self.tracker.set_max_age(max(
+                        1, int(math.ceil(self.args.tracker_max_age_seconds / interval))))
         image = Image.fromarray(frame[..., ::-1])
         if hasattr(self.detector, 'detect_image_with_scores'):
             boxes, detection_scores = self.detector.detect_image_with_scores(image)
@@ -390,19 +438,21 @@ class CameraTracker(object):
             # Judge the detection crop that produced the feature, not the display box.
             other_boxes = [other.last_detection_bbox for other in self.tracker.tracks
                            if other is not track and other.time_since_update == 0]
-            quality = reid_feature_quality(
+            quality, quality_reason = reid_feature_quality_details(
                 frame,
                 feature_bbox,
                 confidence,
                 self.args,
                 track.hits,
-                other_boxes
-            ) if feature is not None else 0.0
+                other_boxes,
+                getattr(track, 'last_visibility_ratio', 1.0)
+            ) if feature is not None else (0.0, 'invalid_embedding')
             tracks.append({
                 'local_id': track.track_id,
                 'bbox': (x1, y1, x2, y2),
                 'feature': feature,
                 'feature_quality': quality,
+                'feature_quality_reason': quality_reason,
             })
         return suppress_duplicate_tracks(
             tracks,
@@ -590,6 +640,8 @@ def parse_args(argv=None):
                         help='Use detector suppression only, or add score-ordered IoU NMS.')
     parser.add_argument('--nms-max-overlap', type=float, default=0.35)
     parser.add_argument('--tracker-max-age', type=int, default=30)
+    parser.add_argument('--tracker-max-age-seconds', type=float, default=2.0,
+                        help='Time-normalized local-track retention; <=0 uses tracker-max-age frames.')
     parser.add_argument('--tracker-n-init', type=int, default=3)
     parser.add_argument('--track-duplicate-containment', type=float, default=.85)
     parser.add_argument('--track-duplicate-max-cosine-distance', type=float, default=.15)
@@ -619,26 +671,39 @@ def parse_args(argv=None):
     parser.add_argument('--global-feature-min-confidence', type=float, default=0.60)
     parser.add_argument('--global-feature-min-track-hits', type=int, default=5)
     parser.add_argument('--global-feature-min-box-height', type=int, default=96)
+    parser.add_argument('--global-feature-min-box-height-ratio', type=float, default=.067,
+                        help='Scale the pixel-height floor down for lower-resolution video.')
     parser.add_argument('--global-feature-min-area-ratio', type=float, default=0.0005)
     parser.add_argument('--global-feature-border-margin', type=int, default=2)
     parser.add_argument('--global-feature-min-blur', type=float, default=15.0)
     parser.add_argument('--global-feature-max-occlusion', type=float, default=0.2,
                         help='Reject ReID crops covered beyond this fraction by another person.')
+    parser.add_argument('--global-feature-min-visibility', type=float, default=0.65,
+                        help='Reject crops whose detected height collapses versus recent track history.')
     parser.add_argument('--global-distance', choices=('cosine', 'euclidean'), default='cosine')
     parser.add_argument('--global-topk', type=int, default=3)
     parser.add_argument('--global-feature-update-interval', type=float, default=0.2)
     parser.add_argument('--global-active-timeout', type=float, default=0.3)
     parser.add_argument('--global-stale-timeout', type=float, default=1800)
     parser.add_argument('--same-camera-reconnect', nargs='?', const=True, type=str2bool, default=True)
-    parser.add_argument('--same-camera-reconnect-timeout', type=float, default=1800.0)
-    parser.add_argument('--same-camera-reconnect-distance', type=float, default=0.4)
+    parser.add_argument('--same-camera-reconnect-timeout', type=float, default=8.0)
+    parser.add_argument('--same-camera-reconnect-distance', type=float, default=0.5)
     parser.add_argument('--same-camera-reconnect-min-iou', type=float, default=0.02)
-    parser.add_argument('--same-camera-reconnect-reid-threshold', type=float, default=.5)
+    parser.add_argument('--same-camera-reconnect-reid-threshold', type=float, default=.4)
     parser.add_argument('--same-camera-reconnect-reid-margin', type=float, default=.05)
+    parser.add_argument('--same-camera-short-reconnect-timeout', type=float, default=3.0)
+    parser.add_argument('--same-camera-short-reconnect-distance', type=float, default=.5)
+    parser.add_argument('--same-camera-short-reconnect-reid-threshold', type=float, default=.65)
     parser.add_argument('--same-camera-conflict-continuity', type=float, default=5.0)
     parser.add_argument('--same-camera-reconnect-confirm-frames', type=int, default=10)
-    parser.add_argument('--same-camera-reconnect-confirm-ratio', type=float, default=0.6)
-    parser.add_argument('--same-camera-reconnect-confirm-threshold', type=float, default=0.35)
+    parser.add_argument('--same-camera-reconnect-confirm-ratio', type=float, default=0.8)
+    parser.add_argument('--same-camera-reconnect-confirm-threshold', type=float, default=0.38)
+    parser.add_argument('--same-camera-reconnect-probation-windows', type=int, default=2)
+    parser.add_argument('--same-camera-reconnect-retry-seconds', type=float, default=2.0,
+                        help='Cooldown before a rejected predecessor may be reconsidered.')
+    parser.add_argument('--global-revalidate-reassign-threshold', type=float, default=0.35)
+    parser.add_argument('--global-revalidate-reassign-margin', type=float, default=0.06)
+    parser.add_argument('--global-revalidate-adapt-threshold', type=float, default=0.45)
 
     parser.add_argument('--display', nargs='?', const=True, type=str2bool, default=True)
     parser.add_argument('--window-name', default='MTMC Stream')
@@ -678,6 +743,8 @@ def main(argv=None, detector=None, encoder=None):
         args.display_wait_ms = 1
     if args.gid_text_scale <= 0:
         raise ValueError('--gid-text-scale must be greater than 0.')
+    if args.tracker_max_age_seconds < 0:
+        raise ValueError('--tracker-max-age-seconds must be >= 0.')
     if args.same_camera_reconnect_timeout < 0:
         raise ValueError('--same-camera-reconnect-timeout must be >= 0.')
     if args.same_camera_reconnect_distance < 0:
@@ -704,6 +771,8 @@ def main(argv=None, detector=None, encoder=None):
         raise ValueError('--global-feature-min-track-hits must be >= 1.')
     if args.global_feature_min_box_height < 1:
         raise ValueError('--global-feature-min-box-height must be >= 1.')
+    if not 0 <= args.global_feature_min_box_height_ratio <= 1:
+        raise ValueError('--global-feature-min-box-height-ratio must be between 0 and 1.')
     if args.global_feature_min_area_ratio < 0:
         raise ValueError('--global-feature-min-area-ratio must be >= 0.')
     if args.global_feature_border_margin < 0:
@@ -712,6 +781,8 @@ def main(argv=None, detector=None, encoder=None):
         raise ValueError('--global-feature-min-blur must be >= 0.')
     if not 0 <= args.global_feature_max_occlusion <= 1:
         raise ValueError('--global-feature-max-occlusion must be between 0 and 1.')
+    if not 0 <= args.global_feature_min_visibility <= 1:
+        raise ValueError('--global-feature-min-visibility must be between 0 and 1.')
     if not 0 <= args.nms_max_overlap <= 1:
         raise ValueError('--nms-max-overlap must be between 0 and 1.')
     if not 0 <= args.track_duplicate_containment <= 1:
@@ -724,10 +795,26 @@ def main(argv=None, detector=None, encoder=None):
         raise ValueError('--same-camera-reconnect-confirm-ratio must be between 0 and 1.')
     if args.same_camera_reconnect_confirm_threshold <= 0:
         raise ValueError('--same-camera-reconnect-confirm-threshold must be > 0.')
+    if args.same_camera_reconnect_probation_windows < 1:
+        raise ValueError('--same-camera-reconnect-probation-windows must be >= 1.')
+    if args.same_camera_reconnect_retry_seconds < 0:
+        raise ValueError('--same-camera-reconnect-retry-seconds must be >= 0.')
+    if args.global_revalidate_reassign_threshold <= 0:
+        raise ValueError('--global-revalidate-reassign-threshold must be > 0.')
+    if args.global_revalidate_reassign_margin <= 0:
+        raise ValueError('--global-revalidate-reassign-margin must be > 0.')
+    if args.global_revalidate_adapt_threshold <= 0:
+        raise ValueError('--global-revalidate-adapt-threshold must be > 0.')
     if args.same_camera_reconnect_reid_threshold <= 0:
         raise ValueError('--same-camera-reconnect-reid-threshold must be > 0.')
     if args.same_camera_reconnect_reid_margin < 0:
         raise ValueError('--same-camera-reconnect-reid-margin must be >= 0.')
+    if args.same_camera_short_reconnect_timeout < 0:
+        raise ValueError('--same-camera-short-reconnect-timeout must be >= 0.')
+    if args.same_camera_short_reconnect_distance < 0:
+        raise ValueError('--same-camera-short-reconnect-distance must be >= 0.')
+    if args.same_camera_short_reconnect_reid_threshold <= 0:
+        raise ValueError('--same-camera-short-reconnect-reid-threshold must be > 0.')
     if args.same_camera_conflict_continuity < 0:
         raise ValueError('--same-camera-conflict-continuity must be >= 0.')
     if not 0 < args.global_reid_strong_threshold <= args.global_reid_threshold:
@@ -780,6 +867,11 @@ def main(argv=None, detector=None, encoder=None):
         confirm_windows=args.global_confirm_windows,
         revalidate_threshold=args.global_revalidate_threshold,
         revalidate_windows=args.global_revalidate_windows,
+        revalidate_reassign_threshold=args.global_revalidate_reassign_threshold,
+        revalidate_reassign_margin=args.global_revalidate_reassign_margin,
+        revalidate_adapt_threshold=args.global_revalidate_adapt_threshold,
+        reconnect_probation_windows=args.same_camera_reconnect_probation_windows,
+        reconnect_retry_seconds=args.same_camera_reconnect_retry_seconds,
         pending_timeout=args.global_pending_timeout,
         match_strategy=args.global_gallery_match,
         candidate_threshold=args.global_candidate_threshold,
@@ -791,6 +883,9 @@ def main(argv=None, detector=None, encoder=None):
         prototype_merge_threshold=args.global_prototype_merge_threshold,
         same_camera_reconnect_reid_threshold=args.same_camera_reconnect_reid_threshold,
         same_camera_reconnect_reid_margin=args.same_camera_reconnect_reid_margin,
+        same_camera_short_reconnect_timeout=args.same_camera_short_reconnect_timeout,
+        same_camera_short_reconnect_distance=args.same_camera_short_reconnect_distance,
+        same_camera_short_reconnect_reid_threshold=args.same_camera_short_reconnect_reid_threshold,
         same_camera_conflict_continuity=args.same_camera_conflict_continuity,
         decision_log=decision_log
     )
@@ -815,14 +910,17 @@ def main(argv=None, detector=None, encoder=None):
     display_enabled = args.display
     last_seq = [-1 for _ in args.streams]
     last_rendered = [None for _ in args.streams]
+    association_now = time.time()
     track_log = None
 
     try:
+        clock_origin = time.time()
         for idx, source in enumerate(args.streams):
             reader = LatestFrameReader(
                 source, idx, loop_file=args.loop_videos, stream_mode=args.stream_mode,
                 queue_size=args.stream_queue_size, capture_backend=args.capture_backend,
-                buffer_size=args.capture_buffer_size, stream_timeout_ms=args.stream_timeout_ms)
+                buffer_size=args.capture_buffer_size, stream_timeout_ms=args.stream_timeout_ms,
+                clock_origin=clock_origin)
             readers.append(reader)
             reader.start()
         if args.track_log:
@@ -836,7 +934,8 @@ def main(argv=None, detector=None, encoder=None):
             any_alive = False
             processed_any_new = False
             for idx, (reader, camera_tracker) in enumerate(zip(readers, trackers)):
-                ret, frame, frame_ts, seq = reader.read()
+                ret, frame, frame_ts, seq = reader.read(
+                    wait=args.stream_mode == 'queue' and reader.is_file)
                 if not reader.stopped:
                     any_alive = True
                 if not ret:
@@ -848,9 +947,11 @@ def main(argv=None, detector=None, encoder=None):
 
                 last_seq[idx] = seq
                 processed_any_new = True
-                tracks = camera_tracker.process(frame)
+                frame_time = frame_ts or now
+                association_now = max(association_now, frame_time)
+                tracks = camera_tracker.process(frame, frame_time)
                 assignments = global_ids.update_camera(
-                    camera_tracker.camera_id, tracks, frame_ts or now)
+                    camera_tracker.camera_id, tracks, frame_time)
                 for track in tracks:
                     global_id = assignments[track['local_id']]
                     if track_log:
@@ -862,6 +963,7 @@ def main(argv=None, detector=None, encoder=None):
                             'global_id': global_id,
                             'bbox': track['bbox'],
                             'feature_quality': track['feature_quality'],
+                            'feature_quality_reason': track['feature_quality_reason'],
                         }) + '\n')
                     draw_global_track(
                         frame,
@@ -875,7 +977,7 @@ def main(argv=None, detector=None, encoder=None):
                 last_rendered[idx] = frame
                 frames.append(frame)
 
-            global_ids.cleanup(now)
+            global_ids.cleanup(association_now)
             if not processed_any_new:
                 if not any_alive:
                     break

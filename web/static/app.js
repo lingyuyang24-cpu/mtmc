@@ -123,7 +123,7 @@ function syncOfflineIdentityMode() {
   });
   $('offline-mode-help').textContent=posthoc
     ? '旧版先显示 LID，全部视频追踪结束后统一融合并重绘 GID；仅用于结果对照。'
-    : '使用与 start_accuracy.ps1 相同的 queue=2、采集时间轴和 GlobalIDManager，预览与输出直接显示 GID。';
+    : '使用与 start_accuracy.ps1 相同的 queue=2、媒体时间轴和 GlobalIDManager，预览与输出直接显示 GID。';
 }
 function validateStreams(values) {
   if(!values.length)throw new Error('请至少添加一路流地址。');
@@ -243,7 +243,8 @@ function renderJob(job) {
   }
   $('downloads').hidden=!job.artifacts.length||!terminal.has(job.status);
   $('artifact-list').replaceChildren();
-  for(const artifact of job.artifacts){const row=node('div','artifact'),link=node('a','',artifact.name);link.href=`/api/jobs/${job.id}/artifacts/${encodeURIComponent(artifact.name)}`;link.download=artifact.name;row.append(link,node('span','muted',formatSize(artifact.size)));$('artifact-list').append(row);}
+  const artifacts=[...job.artifacts].sort((a,b)=>(a.name==='tracking.mp4'?-1:0)-(b.name==='tracking.mp4'?-1:0));
+  for(const artifact of artifacts){const label=artifact.name==='tracking.mp4'?'tracking.mp4（多摄像头总览）':artifact.name;const row=node('div','artifact'),link=node('a','',label);link.href=`/api/jobs/${job.id}/artifacts/${encodeURIComponent(artifact.name)}`;link.download=artifact.name;row.append(link,node('span','muted',formatSize(artifact.size)));$('artifact-list').append(row);}
   updateControls();
 }
 function renderHistory() {

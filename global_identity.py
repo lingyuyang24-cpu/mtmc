@@ -73,6 +73,7 @@ class LocalTrackState:
         self.camera_id = int(camera_id)
         self.local_id = int(local_id)
         self.first_seen = self.last_seen = float(now)
+        self.first_bbox = None
         self.last_bbox = None
         self.features = deque(maxlen=max_features)
         self.feature_qualities = deque(maxlen=max_features)
@@ -89,20 +90,61 @@ class LocalTrackState:
         self.candidate_rank_ids = deque(maxlen=max_features)
         self.candidate_started = None
         self.candidate_progress = None
+        self.candidate_score = None
+        self.candidate_entry_gap = None
+        self.candidate_entry_spatial = None
         self.assignment_started = None
         self.reconnect_features = []
         self.reconnect_qualities = []
         self.reconnect_matches = []
+        self.reconnect_relaxed_matches = []
         self.mismatch_windows = 0
         self.suspect_features = []
         self.suspect_qualities = []
+        self.mismatch_candidates = []
+        self.reconnect_probation_source = None
+        self.reconnect_probation_windows = 0
+        self.reconnect_probation_features = []
+        self.reconnect_probation_qualities = []
+        self.reconnect_probation_reference = None
+        self.reconnect_probation_entry_bridge = False
+        self.reconnect_previous_camera_state = None
+        self.reconnect_previous_last_seen = None
         self.blocked_ids = set()
+        self.temporary_blocked_ids = {}
         self.last_candidates = []
+
+    def block_temporarily(self, global_id, now, seconds):
+        if global_id is None:
+            return
+        self.temporary_blocked_ids[int(global_id)] = max(
+            self.temporary_blocked_ids.get(int(global_id), float('-inf')),
+            float(now) + max(0.0, float(seconds)))
+
+    def identity_blocked(self, global_id, now):
+        global_id = int(global_id)
+        if global_id in self.blocked_ids:
+            return True
+        expires = self.temporary_blocked_ids.get(global_id)
+        if expires is None:
+            return False
+        if float(now) < expires:
+            return True
+        del self.temporary_blocked_ids[global_id]
+        return False
+
+    def retry_cooldown_active(self, now):
+        for global_id in list(self.temporary_blocked_ids):
+            self.identity_blocked(global_id, now)
+        return bool(self.temporary_blocked_ids)
 
     def add_observation(self, feature, bbox, quality, now):
         self.last_seen = float(now)
         if bbox is not None:
-            self.last_bbox = tuple(float(v) for v in bbox)
+            normalized_bbox = tuple(float(v) for v in bbox)
+            if self.first_bbox is None:
+                self.first_bbox = normalized_bbox
+            self.last_bbox = normalized_bbox
         if feature is None or not np.isfinite(quality) or quality <= 0:
             return None
         feature = normalize_feature(feature)
@@ -132,6 +174,9 @@ class LocalTrackState:
     def clear_candidate(self):
         self.candidate_id = self.candidate_source = self.candidate_started = None
         self.candidate_progress = None
+        self.candidate_score = None
+        self.candidate_entry_gap = None
+        self.candidate_entry_spatial = None
         self.candidate_votes = 0
         self.candidate_features.clear()
         self.candidate_qualities.clear()
@@ -140,6 +185,7 @@ class LocalTrackState:
         self.reconnect_features = []
         self.reconnect_qualities = []
         self.reconnect_matches = []
+        self.reconnect_relaxed_matches = []
 
 
 class GlobalIdentity:
@@ -217,35 +263,42 @@ class GlobalIDManager:
         feature_min_novelty=0.03, feature_update_max_distance=0.35,
         metric='cosine', topk=3, feature_update_interval=0.2,
         active_timeout=0.3, stale_timeout=1800.0, same_camera_reconnect=True,
-        same_camera_reconnect_timeout=5.0, same_camera_reconnect_distance=0.4,
+        same_camera_reconnect_timeout=8.0, same_camera_reconnect_distance=0.5,
         same_camera_reconnect_min_iou=0.02, reconnect_confirm_frames=10,
-        reconnect_confirm_ratio=0.6, reconnect_confirm_threshold=0.35,
+        reconnect_confirm_ratio=0.8, reconnect_confirm_threshold=0.38,
         confirm_windows=3, revalidate_threshold=0.4, revalidate_windows=3,
-        revalidate_reassign_threshold=.20, revalidate_reassign_margin=.15,
-        revalidate_adapt_threshold=.55,
+        revalidate_reassign_threshold=.35, revalidate_reassign_margin=.06,
+        revalidate_adapt_threshold=.45, reconnect_probation_windows=2,
         pending_timeout=10.0, match_strategy='topk', candidate_threshold=None,
         strong_threshold=None, borderline_confirm_frames=15,
         borderline_confirm_ratio=.8, borderline_confirm_threshold=None,
         prototype_count=6, prototype_merge_threshold=.15,
-        same_camera_reconnect_reid_threshold=.5,
+        same_camera_reconnect_reid_threshold=.4,
         same_camera_reconnect_reid_margin=.05,
-        same_camera_conflict_continuity=5.0, decision_log=None
+        same_camera_short_reconnect_timeout=3.0,
+        same_camera_short_reconnect_distance=.5,
+        same_camera_short_reconnect_reid_threshold=.65,
+        same_camera_conflict_continuity=5.0, reconnect_retry_seconds=2.0,
+        decision_log=None
     ):
         if metric not in ('cosine', 'euclidean'):
             raise ValueError('Unknown ReID metric: {}'.format(metric))
         if not 1 <= anchor_size <= gallery_size:
             raise ValueError('anchor_size must be between 1 and gallery_size.')
         if min(min_features, aggregate_frames, confirm_windows, revalidate_windows,
-               reconnect_confirm_frames, topk) < 1:
+               reconnect_confirm_frames, reconnect_probation_windows, topk) < 1:
             raise ValueError('Feature, confirmation and top-k counts must be positive.')
         if track_feature_size < max(min_features, aggregate_frames):
             raise ValueError('track_feature_size must cover min_features and aggregate_frames.')
         if min(threshold, revalidate_threshold, reconnect_confirm_threshold,
+               revalidate_reassign_threshold, revalidate_reassign_margin,
                feature_update_max_distance, pending_timeout) <= 0:
             raise ValueError('Distance thresholds and pending_timeout must be positive.')
         if min(delay_seconds, margin, active_timeout, stale_timeout,
                same_camera_reconnect_timeout, feature_update_interval,
                feature_min_novelty, same_camera_reconnect_distance,
+               same_camera_short_reconnect_timeout,
+               same_camera_short_reconnect_distance,
                same_camera_conflict_continuity) < 0:
             raise ValueError('Timeouts, margins and distances must be nonnegative.')
         if not 0 < reconnect_confirm_ratio <= 1:
@@ -283,7 +336,16 @@ class GlobalIDManager:
         self.prototype_merge_threshold = float(prototype_merge_threshold)
         self.same_camera_reconnect_reid_threshold = float(same_camera_reconnect_reid_threshold)
         self.same_camera_reconnect_reid_margin = float(same_camera_reconnect_reid_margin)
+        self.same_camera_short_reconnect_timeout = float(same_camera_short_reconnect_timeout)
+        self.same_camera_short_reconnect_distance = float(same_camera_short_reconnect_distance)
+        self.same_camera_short_reconnect_reid_threshold = float(
+            same_camera_short_reconnect_reid_threshold)
+        if self.same_camera_short_reconnect_reid_threshold <= 0:
+            raise ValueError('Short reconnect ReID threshold must be positive.')
         self.same_camera_conflict_continuity = float(same_camera_conflict_continuity)
+        self.reconnect_retry_seconds = float(reconnect_retry_seconds)
+        if self.reconnect_retry_seconds < 0:
+            raise ValueError('Reconnect retry cooldown must be nonnegative.')
         self.decision_log = decision_log
         self.threshold = threshold
         self.margin = margin
@@ -314,6 +376,7 @@ class GlobalIDManager:
         self.revalidate_reassign_threshold = float(revalidate_reassign_threshold)
         self.revalidate_reassign_margin = float(revalidate_reassign_margin)
         self.revalidate_adapt_threshold = float(revalidate_adapt_threshold)
+        self.reconnect_probation_windows = int(reconnect_probation_windows)
         self.pending_timeout = pending_timeout
         self.local_tracks = {}
         self.global_tracks = {}
@@ -402,20 +465,35 @@ class GlobalIDManager:
 
         if accepted is None or not self._ready_to_confirm(state, now):
             return None
+        # A failed positional attempt often contains the worst post-occlusion
+        # crops. Keep collecting evidence briefly instead of immediately minting
+        # another GID while the correct predecessor is cooling down.
+        retry_cooldown = state.retry_cooldown_active(now)
         if state.assignment_started is None:
             state.assignment_started = now
         # Same-camera continuity is stronger evidence than a generic gallery
         # candidate.  Evaluate it first so a previously fragmented duplicate
         # identity cannot hide the actual predecessor.
         if state.candidate_id is None:
-            reconnect_id = self._same_camera_reconnect_id(state, now)
-            if reconnect_id is not None:
+            reconnect = self._short_same_camera_reconnect_id(state, now)
+            reconnect_source = 'position_short'
+            if reconnect is None:
+                reconnect = self._same_camera_reconnect_id(state, now)
+                reconnect_source = 'position'
+            if reconnect is not None:
+                reconnect_id, reconnect_score = reconnect
                 state.candidate_id = reconnect_id
-                state.candidate_source = 'position'
+                state.candidate_source = reconnect_source
+                state.candidate_score = reconnect_score
                 state.candidate_started = now
                 state.candidate_progress = now
+                self._log(state, 'position_candidate', None,
+                          candidate_id=reconnect_id,
+                          reconnect_source=reconnect_source,
+                          entry_gap=state.candidate_entry_gap,
+                          entry_spatial=state.candidate_entry_spatial)
                 return None
-        if state.candidate_source == 'position':
+        if state.candidate_source in ('position', 'position_short'):
             self._confirm_position(state, accepted, quality, now)
             return state.global_id
 
@@ -426,6 +504,20 @@ class GlobalIDManager:
             return None
         distances = self._candidates(state, aggregated, now, window, window_weights)
         best = distances[0] if distances else None
+
+        if retry_cooldown:
+            separated = (best is not None and
+                (len(distances) == 1 or distances[1][1] - best[1] >= self.margin))
+            retry_limit = (self.strong_threshold if self.strong_threshold is not None
+                           else self.threshold)
+            if best and best[1] <= retry_limit and separated:
+                self._add_global_feature(best[0], aggregated, weight)
+                self._bind(state, best[0], now, 'retry_alternative_strong')
+            else:
+                self._log(state, 'retry_cooldown', None,
+                          candidates=distances[:3],
+                          retry_after=max(state.temporary_blocked_ids.values()))
+            return state.global_id
 
         # With an explicit strong threshold, a clear high-confidence match can
         # bind immediately. Wider or ambiguous candidates remain private until
@@ -548,13 +640,14 @@ class GlobalIDManager:
             state.features.clear()
             state.feature_qualities.clear()
             state.first_seen = now
+            state.first_bbox = state.last_bbox
             # Discard stale evidence without extending the assignment deadline.
             # Otherwise repeated short gaps can keep an ambiguous person pending forever.
 
     def _candidates(self, state, feature, now, features=None, qualities=None):
         distances = []
         for global_id, identity in self.global_tracks.items():
-            if global_id in state.blocked_ids or self._global_active_in_same_camera(global_id, state, now):
+            if state.identity_blocked(global_id, now) or self._global_active_in_same_camera(global_id, state, now):
                 continue
             if self.match_strategy == 'bidirectional' and features is not None and len(features) >= 2:
                 query = RepresentativeGallery(list(features), list(qualities) if qualities is not None else None,
@@ -577,24 +670,52 @@ class GlobalIDManager:
             # for retention; initial cross-camera binding remains bidirectional.
             distances = feature_distance(samples, self.global_tracks[state.global_id].features, self.metric)
             distance = float(np.average(distances.min(axis=1), weights=qualities))
-        if distance is None or distance > self.revalidate_threshold:
+        reference_distance = None
+        reference_ok = False
+        if (state.reconnect_probation_entry_bridge
+                and state.reconnect_probation_reference is not None):
+            values = self._distance_values(
+                feature, [state.reconnect_probation_reference])
+            if values is not None and len(values):
+                reference_distance = float(values[0])
+                reference_ok = reference_distance <= self.revalidate_threshold
+        if (distance is None or distance > self.revalidate_threshold) and not reference_ok:
             state.mismatch_windows += 1
             self._log(state, 'gallery_frozen', state.global_id, distance=distance,
                       mismatch_windows=state.mismatch_windows)
             state.suspect_features.append(feature)
             state.suspect_qualities.append(quality)
+            ranked_window = [(gid, value) for gid, value in
+                             self._candidates(state, feature, now)
+                             if gid != state.global_id]
+            alternative = ranked_window[0] if ranked_window else None
+            separated = (alternative is not None and
+                (len(ranked_window) == 1 or
+                 ranked_window[1][1] - alternative[1] >= self.margin))
+            state.mismatch_candidates.append(
+                (alternative[0], alternative[1], distance - alternative[1])
+                if separated and distance is not None else None)
             if state.mismatch_windows >= self.revalidate_windows:
                 current_id = state.global_id
                 suspect = mean_feature(state.suspect_features, state.suspect_qualities)
                 ranked = [(gid, value) for gid, value in self._candidates(state, suspect, now)
                           if gid != current_id]
                 alternative = ranked[0] if ranked else None
-                separated = (alternative is not None and
-                    (len(ranked) == 1 or ranked[1][1] - alternative[1] >= self.margin))
-                should_reassign = (separated
-                    and alternative[1] <= self.revalidate_reassign_threshold
-                    and distance - alternative[1] >= self.revalidate_reassign_margin)
+                stable = [item for item in state.mismatch_candidates if item is not None]
+                stable_id = stable[0][0] if stable else None
+                stable_alternative = (
+                    len(stable) == self.revalidate_windows and
+                    all(item[0] == stable_id for item in stable) and
+                    max(item[1] for item in stable) <= self.revalidate_reassign_threshold and
+                    min(item[2] for item in stable) >= self.revalidate_reassign_margin)
+                aggregate_agrees = (alternative is not None and
+                    alternative[0] == stable_id and
+                    alternative[1] <= self.revalidate_reassign_threshold and
+                    (len(ranked) == 1 or
+                     ranked[1][1] - alternative[1] >= self.margin))
+                should_reassign = stable_alternative and aggregate_agrees
                 if should_reassign:
+                    self._restore_reconnect_snapshot(state, current_id)
                     state.blocked_ids.add(current_id)
                     state.global_id = alternative[0]
                     state.last_global_update = now
@@ -604,6 +725,8 @@ class GlobalIDManager:
                     self._log(state, 'revalidate_reassigned', alternative[0],
                               previous_global_id=current_id, distance=distance,
                               alternative_distance=alternative[1])
+                elif state.reconnect_probation_source is not None:
+                    self._rollback_reconnect(state, current_id, now, distance, ranked)
                 else:
                     # Continuous LID evidence is stronger than a moderate pose
                     # distance. Keep the visible identity stable and learn the
@@ -616,10 +739,36 @@ class GlobalIDManager:
                 state.mismatch_windows = 0
                 state.suspect_features = []
                 state.suspect_qualities = []
+                state.mismatch_candidates = []
             return
         state.mismatch_windows = 0
         state.suspect_features = []
         state.suspect_qualities = []
+        state.mismatch_candidates = []
+        if state.reconnect_probation_source is not None:
+            if self.match_strategy == 'bidirectional' and samples:
+                state.reconnect_probation_features.extend(samples)
+                state.reconnect_probation_qualities.extend(qualities)
+            else:
+                state.reconnect_probation_features.append(feature)
+                state.reconnect_probation_qualities.append(quality)
+            state.reconnect_probation_windows += 1
+            if state.reconnect_probation_windows < self.reconnect_probation_windows:
+                return
+            committed = 0
+            for sample, weight in zip(state.reconnect_probation_features,
+                                      state.reconnect_probation_qualities):
+                committed += bool(self._add_global_feature(
+                    state.global_id, sample, weight, allow_novel=True))
+            source = state.reconnect_probation_source
+            used_entry_reference = state.reconnect_probation_entry_bridge
+            self._clear_reconnect_probation(state)
+            state.last_global_update = now
+            self._log(state, 'reconnect_committed', state.global_id,
+                      reconnect_source=source, committed_features=committed,
+                      used_entry_reference=used_entry_reference,
+                      reference_distance=reference_distance)
+            return
         if now - state.last_global_update >= self.feature_update_interval:
             if self.match_strategy == 'bidirectional' and samples:
                 for sample, weight in zip(samples, qualities):
@@ -631,6 +780,7 @@ class GlobalIDManager:
             state.last_global_update = now
 
     def _reset_identity(self, state, blocked_id, now):
+        self._restore_reconnect_snapshot(state, blocked_id)
         state.blocked_ids.add(blocked_id)
         state.global_id = None
         state.features.clear()
@@ -640,12 +790,57 @@ class GlobalIDManager:
         state.clear_candidate()
         state.assignment_started = None
         state.first_seen = now
+        state.first_bbox = state.last_bbox
         state.mismatch_windows = 0
         state.suspect_features = []
         state.suspect_qualities = []
+        state.mismatch_candidates = []
+        self._clear_reconnect_probation(state)
+
+    def _clear_reconnect_probation(self, state):
+        state.reconnect_probation_source = None
+        state.reconnect_probation_windows = 0
+        state.reconnect_probation_features = []
+        state.reconnect_probation_qualities = []
+        state.reconnect_probation_reference = None
+        state.reconnect_probation_entry_bridge = False
+        state.reconnect_previous_camera_state = None
+        state.reconnect_previous_last_seen = None
+
+    def _restore_reconnect_snapshot(self, state, global_id):
+        if state.reconnect_probation_source is None:
+            return
+        identity = self.global_tracks.get(global_id)
+        if identity is not None:
+            previous = state.reconnect_previous_camera_state
+            if previous is None:
+                identity.camera_states.pop(state.camera_id, None)
+            else:
+                identity.camera_states[state.camera_id] = dict(previous)
+            if state.reconnect_previous_last_seen is not None:
+                identity.last_seen = state.reconnect_previous_last_seen
+        self._clear_reconnect_probation(state)
+
+    def _rollback_reconnect(self, state, current_id, now, distance, ranked):
+        source = state.reconnect_probation_source
+        self._restore_reconnect_snapshot(state, current_id)
+        state.block_temporarily(current_id, now, self.reconnect_retry_seconds)
+        state.global_id = None
+        state.assignment_started = now
+        state.clear_candidate()
+        state.clear_pending_features()
+        state.features.clear()
+        state.feature_qualities.clear()
+        state.first_seen = now
+        state.first_bbox = state.last_bbox
+        self._log(state, 'reconnect_rolled_back', None,
+                  previous_global_id=current_id, reconnect_source=source,
+                  distance=distance, candidates=ranked[:3],
+                  retry_after=now + self.reconnect_retry_seconds)
 
     def _confirm_position(self, state, feature, quality, now):
         candidate = state.candidate_id
+        short_reconnect = state.candidate_source == 'position_short'
         identity = self.global_tracks.get(candidate)
         if identity is None or self._global_active_in_same_camera(candidate, state, now):
             self._reject_position(state, now)
@@ -656,65 +851,240 @@ class GlobalIDManager:
                         if gid != candidate]
         # Spatial continuity may break a near tie against a duplicate gallery.
         # A substantially better appearance alternative still rejects it.
-        matched = (distance is not None and distance <= self.reconnect_confirm_threshold
-                   and (not alternatives or min(alternatives)
-                        + self.same_camera_reconnect_reid_margin >= distance))
-        if matched:
+        # Candidate retrieval may be deliberately wider, but committing a GID
+        # always uses the independent strict confirmation threshold.
+        threshold = self.reconnect_confirm_threshold
+        # The first box of a new local track captures the actual occlusion exit.
+        # By the time enough ReID samples are collected the person may already
+        # have walked several body widths, so using only the current box throws
+        # away the strongest same-camera continuity evidence. A very short,
+        # spatially close bridge may also explain why another camera has already
+        # created a duplicate gallery that looks slightly better.
+        strong_entry_bridge = (
+            short_reconnect
+            and state.candidate_entry_gap is not None
+            and state.candidate_entry_spatial is not None
+            and state.candidate_entry_gap <= min(
+                .75, self.same_camera_short_reconnect_timeout)
+            and state.candidate_entry_spatial <=
+                self.same_camera_short_reconnect_distance)
+        # Longer or spatially weaker reconnects still cannot override a clearly
+        # better appearance identity.
+        alternative_ok = (strong_entry_bridge or not alternatives or
+                          min(alternatives) + self.same_camera_reconnect_reid_margin
+                          >= distance)
+        strict_match = distance is not None and distance <= threshold and alternative_ok
+        candidate_limit = (self.same_camera_short_reconnect_reid_threshold
+                           if short_reconnect else
+                           self.same_camera_reconnect_reid_threshold)
+        relaxed_limit = min(candidate_limit, threshold + .05)
+        relaxed_match = (distance is not None and distance <= relaxed_limit
+                         and alternative_ok)
+        if relaxed_match:
             state.candidate_progress = now
         state.reconnect_features.append(feature)
         state.reconnect_qualities.append(quality)
-        state.reconnect_matches.append(matched)
+        state.reconnect_matches.append(strict_match)
+        state.reconnect_relaxed_matches.append(relaxed_match)
         if len(state.reconnect_matches) < self.reconnect_confirm_frames:
             return
-        support = sum(state.reconnect_matches) / len(state.reconnect_matches)
-        if support < self.reconnect_confirm_ratio:
-            self._reject_position(state, now)
+        # Use a rolling window so partial crops immediately after an occlusion
+        # cannot permanently decide the whole new track. A relaxed spatially
+        # supported decision still needs both near-unanimous relaxed evidence
+        # and at least half of the window inside the strict threshold.
+        recent = state.reconnect_matches[-self.reconnect_confirm_frames:]
+        recent_relaxed = state.reconnect_relaxed_matches[-self.reconnect_confirm_frames:]
+        support = sum(recent) / len(recent)
+        relaxed_support = sum(recent_relaxed) / len(recent_relaxed)
+        relaxed_ok = (relaxed_support >= max(.9, self.reconnect_confirm_ratio)
+                      and support >= .5)
+        recent_features = state.reconnect_features[-self.reconnect_confirm_frames:]
+        recent_qualities = state.reconnect_qualities[-self.reconnect_confirm_frames:]
+        aggregate = mean_feature(recent_features, recent_qualities)
+        aggregate_distance = self._identity_distance(aggregate, identity)
+        aggregate_alternatives = [value for gid, value in
+                                  self._candidates(state, aggregate, now)
+                                  if gid != candidate]
+        aggregate_separated = (aggregate_distance is not None and (
+            strong_entry_bridge or not aggregate_alternatives or
+            min(aggregate_alternatives) + self.same_camera_reconnect_reid_margin
+            >= aggregate_distance))
+        # Candidate selection and this window use disjoint observations. Let a
+        # stable aggregate confirm a spatial predecessor even when every single
+        # post-occlusion crop is noisy; probation still protects the gallery.
+        aggregate_limit = min(
+            candidate_limit,
+            threshold + (.18 if strong_entry_bridge else .08))
+        aggregate_ok = (aggregate_distance is not None
+                        and aggregate_distance <= aggregate_limit
+                        and aggregate_separated)
+        if (support < self.reconnect_confirm_ratio and not relaxed_ok
+                and not aggregate_ok):
+            if len(state.reconnect_matches) < self.reconnect_confirm_frames * 3:
+                self._log(state, 'position_pending', None,
+                          candidate_id=candidate, distance=distance,
+                          aggregate_distance=aggregate_distance,
+                          support_ratio=support,
+                          relaxed_support_ratio=relaxed_support,
+                          confirm_samples=len(state.reconnect_matches))
+                return
+            self._reject_position(
+                state, now, distance=distance, support_ratio=support,
+                aggregate_distance=aggregate_distance,
+                relaxed_support_ratio=relaxed_support,
+                confirm_samples=len(state.reconnect_matches))
             return
-        # Rejected observations must not contaminate the recovered gallery.
-        good = [(f, q) for f, q, match in zip(state.reconnect_features,
-                state.reconnect_qualities, state.reconnect_matches) if match]
-        feature = mean_feature([f for f, _ in good], [q for _, q in good])
-        self._add_global_feature(candidate, feature, float(np.mean([q for _, q in good])))
-        self._bind(state, candidate, now, 'position_confirmed')
+        # Keep accepted reconnect evidence quarantined. Only clean windows after
+        # binding may commit it; a failed probation can therefore roll back
+        # without having polluted the global gallery.
+        self._bind(state, candidate, now,
+                   'position_short_confirmed' if short_reconnect else 'position_confirmed')
 
-    def _reject_position(self, state, now):
-        state.blocked_ids.add(state.candidate_id)
+    def _reject_position(self, state, now, **details):
         rejected = state.candidate_id
+        state.block_temporarily(rejected, now, self.reconnect_retry_seconds)
         state.clear_candidate()
         state.clear_pending_features()
         state.features.clear()
         state.feature_qualities.clear()
         state.first_seen = now
+        state.first_bbox = state.last_bbox
         state.assignment_started = now
         # Resume appearance confirmation: a different existing GID may be correct.
-        self._log(state, 'position_rejected', rejected)
+        self._log(state, 'position_rejected', rejected,
+                  retry_after=now + self.reconnect_retry_seconds, **details)
 
     def _same_camera_reconnect_id(self, state, now):
-        if not self.same_camera_reconnect or state.last_bbox is None:
+        if not self.same_camera_reconnect or state.first_bbox is None:
             return None
         candidates = []
         query = mean_feature(state.features, state.feature_qualities)
         for gid, identity in self.global_tracks.items():
-            if gid in state.blocked_ids or self._global_active_in_same_camera(gid, state, now):
+            if (state.identity_blocked(gid, now)
+                    or self._global_confirmed_in_same_camera(gid, state, now)):
                 continue
             previous = identity.camera_states.get(state.camera_id)
             if previous is None:
                 continue
-            age = now - previous['time']
+            age = state.first_seen - previous['time']
             if not 0 <= age <= self.same_camera_reconnect_timeout:
                 continue
-            distance = bbox_center_distance_ratio(state.last_bbox, previous['bbox'])
-            overlap = bbox_iou(state.last_bbox, previous['bbox'])
+            distance = bbox_center_distance_ratio(state.first_bbox, previous['bbox'])
+            overlap = bbox_iou(state.first_bbox, previous['bbox'])
             if (distance <= self.same_camera_reconnect_distance or
                     (overlap > 0 and overlap >= self.same_camera_reconnect_min_iou)):
                 appearance = self._identity_distance(query, identity)
                 if appearance is not None and appearance <= self.same_camera_reconnect_reid_threshold:
-                    candidates.append((appearance, distance - .5*overlap + .01*age, gid))
+                    candidates.append((appearance, distance - .5*overlap + .01*age,
+                                       gid, age, distance))
         candidates.sort()
         if not candidates or (len(candidates) > 1 and
                 candidates[1][0]-candidates[0][0] < self.same_camera_reconnect_reid_margin):
             return None
-        return candidates[0][2]
+        appearance, spatial_score, gid, age, distance = candidates[0]
+        score = (appearance, spatial_score)
+        if not self._reserve_position_candidate(state, gid, score, now):
+            return None
+        state.candidate_entry_gap = age
+        state.candidate_entry_spatial = distance
+        return gid, score
+
+    def _short_same_camera_reconnect_id(self, state, now):
+        """Use the last local-track position for a brief detector occlusion.
+
+        Global camera positions intentionally freeze when appearance becomes
+        suspicious.  The continuously owned local track still provides useful
+        last-position evidence for a short occlusion, without relaxing long-term
+        reconnect rules.
+        """
+        if (not self.same_camera_reconnect or state.first_bbox is None
+                or self.same_camera_short_reconnect_timeout <= 0):
+            return None
+        query = mean_feature(state.features, state.feature_qualities)
+        candidates = {}
+        for previous in self.local_tracks.values():
+            gid = previous.global_id
+            if (previous is state or previous.camera_id != state.camera_id
+                    or gid is None or state.identity_blocked(gid, now)
+                    or previous.last_bbox is None
+                    or self._global_confirmed_in_same_camera(gid, state, now)):
+                continue
+            age = state.first_seen - previous.last_seen
+            if not 0 <= age <= self.same_camera_short_reconnect_timeout:
+                continue
+            # Raw local-track position is trusted only after the predecessor
+            # has been continuously observed long enough to be established.
+            # This prevents a brief, nearby false track from overriding the
+            # better appearance match of another identity.
+            established_duration = previous.last_seen - previous.first_seen
+            established_samples = max(
+                self.reconnect_confirm_frames * 2, self.min_features * 3)
+            established_by_features = (
+                len(previous.features) >= established_samples and
+                previous.mean_quality() >= self.anchor_min_confidence)
+            if (established_duration < self.same_camera_conflict_continuity
+                    and not established_by_features):
+                continue
+            spatial = bbox_center_distance_ratio(state.first_bbox, previous.last_bbox)
+            overlap = bbox_iou(state.first_bbox, previous.last_bbox)
+            if not (spatial <= self.same_camera_short_reconnect_distance
+                    or (overlap > 0 and overlap >= self.same_camera_reconnect_min_iou)):
+                continue
+            appearance = self._identity_distance(query, self.global_tracks[gid])
+            if (appearance is None
+                    or appearance > self.same_camera_short_reconnect_reid_threshold):
+                continue
+            score = (appearance, spatial - .5 * overlap + .01 * age,
+                     gid, age, spatial)
+            if gid not in candidates or score < candidates[gid]:
+                candidates[gid] = score
+        ranked = sorted(candidates.values())
+        if not ranked or (len(ranked) > 1 and
+                ranked[1][0] - ranked[0][0] < self.same_camera_reconnect_reid_margin):
+            return None
+        appearance, spatial_score, gid, age, spatial = ranked[0]
+        score = (appearance, spatial_score)
+        if not self._reserve_position_candidate(state, gid, score, now):
+            return None
+        state.candidate_entry_gap = age
+        state.candidate_entry_spatial = spatial
+        return gid, score
+
+    def _global_confirmed_in_same_camera(self, global_id, state, now):
+        for other in self.local_tracks.values():
+            if (other is state or other.camera_id != state.camera_id
+                    or other.global_id != global_id):
+                continue
+            if self._frame_camera == state.camera_id:
+                if other.local_id in self._frame_local_ids:
+                    return True
+            elif abs(now - other.last_seen) <= self.active_timeout:
+                return True
+        return False
+
+    def _reserve_position_candidate(self, state, global_id, score, now):
+        """Resolve competing positional proposals without detector-order bias."""
+        for other in self.local_tracks.values():
+            if (other is state or other.camera_id != state.camera_id
+                    or other.candidate_id != global_id
+                    or other.local_id not in self._frame_local_ids):
+                continue
+            previous_score = other.candidate_score
+            if previous_score is None:
+                return False
+            appearance_better = (
+                score[0] + self.same_camera_reconnect_reid_margin < previous_score[0])
+            near_appearance = (
+                abs(score[0] - previous_score[0]) <= self.same_camera_reconnect_reid_margin)
+            spatial_better = score[1] + .10 < previous_score[1]
+            if not (appearance_better or (near_appearance and spatial_better)):
+                return False
+            displaced = other.candidate_id
+            other.clear_candidate()
+            self._log(other, 'position_candidate_displaced', displaced,
+                      replacement_local_id=state.local_id,
+                      previous_score=previous_score, replacement_score=score)
+        return True
 
     def _global_active_in_same_camera(self, global_id, state, now):
         for other in self.local_tracks.values():
@@ -791,6 +1161,30 @@ class GlobalIDManager:
     def _bind(self, state, global_id, now, action):
         details = dict(candidates=state.last_candidates[:3], confirm_windows=state.candidate_votes,
                        candidate_id=state.candidate_id)
+        reconnect_source = state.candidate_source if action in (
+            'position_confirmed', 'position_short_confirmed') else None
+        if reconnect_source is not None:
+            identity = self.global_tracks[global_id]
+            previous = identity.camera_states.get(state.camera_id)
+            state.reconnect_probation_source = reconnect_source
+            state.reconnect_probation_windows = 0
+            state.reconnect_probation_features = []
+            state.reconnect_probation_qualities = []
+            state.reconnect_probation_reference = mean_feature(
+                state.reconnect_features, state.reconnect_qualities)
+            state.reconnect_probation_entry_bridge = (
+                reconnect_source == 'position_short'
+                and state.candidate_entry_gap is not None
+                and state.candidate_entry_spatial is not None
+                and state.candidate_entry_gap <= min(
+                    .75, self.same_camera_short_reconnect_timeout)
+                and state.candidate_entry_spatial <=
+                    self.same_camera_short_reconnect_distance)
+            state.reconnect_previous_camera_state = (
+                None if previous is None else dict(previous))
+            state.reconnect_previous_last_seen = identity.last_seen
+        else:
+            self._clear_reconnect_probation(state)
         state.global_id = global_id
         state.last_global_update = now
         state.clear_candidate()
@@ -841,6 +1235,8 @@ class GlobalIDManager:
     def cleanup(self, now):
         for key, state in list(self.local_tracks.items()):
             if now - state.last_seen > self.stale_timeout:
+                if state.global_id is not None:
+                    self._restore_reconnect_snapshot(state, state.global_id)
                 del self.local_tracks[key]
 
     def _log(self, state, action, global_id, **details):
@@ -849,6 +1245,7 @@ class GlobalIDManager:
                 timestamp=state.last_seen, action=action, global_id=global_id,
                 strategy=self.match_strategy, threshold=self.threshold,
                 candidate_threshold=self.candidate_threshold, margin=self.margin, **details))
-        if action not in ('reid_pending', 'borderline_pending', 'borderline_extended'):
+        if action not in ('reid_pending', 'borderline_pending', 'borderline_extended',
+                          'position_pending', 'retry_cooldown'):
             print('[GlobalReID] camera={} local={} action={} assigned_gid={}'.format(
                 state.camera_id, state.local_id, action, global_id))

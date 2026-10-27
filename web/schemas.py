@@ -15,6 +15,7 @@ class TrackingOptions(BaseModel):
 
     deep_sort_max_cosine_distance: float = Field(default=0.20, gt=0, le=2)
     tracker_max_age: int = Field(default=30, ge=1, le=600)
+    tracker_max_age_seconds: float = Field(default=2.0, ge=0, le=30)
     nms_max_overlap: float = Field(default=0.35, ge=0, le=1)
     tracker_new_track_min_confidence: float = Field(default=0.25, ge=0, le=1)
     track_duplicate_containment: float = Field(default=0.85, ge=0, le=1)
@@ -33,22 +34,33 @@ class TrackingOptions(BaseModel):
 
     global_feature_min_confidence: float = Field(default=0.60, ge=0, le=1)
     global_feature_min_box_height: int = Field(default=96, ge=1, le=4096)
+    global_feature_min_box_height_ratio: float = Field(default=0.067, ge=0, le=1)
     global_feature_max_occlusion: float = Field(default=0.20, ge=0, le=1)
+    global_feature_min_visibility: float = Field(default=0.65, ge=0, le=1)
     global_feature_update_max_distance: float = Field(default=0.35, gt=0, le=2)
+    global_revalidate_reassign_threshold: float = Field(default=0.35, gt=0, le=2)
+    global_revalidate_reassign_margin: float = Field(default=0.06, gt=0, le=1)
+    global_revalidate_adapt_threshold: float = Field(default=0.45, gt=0, le=2)
 
     same_camera_reconnect: bool = True
-    same_camera_reconnect_timeout: float = Field(default=1800, ge=0, le=86400)
-    same_camera_reconnect_distance: float = Field(default=1.0, ge=0, le=10)
-    same_camera_reconnect_reid_threshold: float = Field(default=0.50, gt=0, le=2)
+    same_camera_reconnect_timeout: float = Field(default=8, ge=0, le=86400)
+    same_camera_reconnect_distance: float = Field(default=0.50, ge=0, le=10)
+    same_camera_reconnect_reid_threshold: float = Field(default=0.40, gt=0, le=2)
     same_camera_reconnect_reid_margin: float = Field(default=0.05, ge=0, le=1)
+    same_camera_short_reconnect_timeout: float = Field(default=3, ge=0, le=300)
+    same_camera_short_reconnect_distance: float = Field(default=0.50, ge=0, le=10)
+    same_camera_short_reconnect_reid_threshold: float = Field(default=0.65, gt=0, le=2)
     same_camera_reconnect_confirm_frames: int = Field(default=10, ge=1, le=300)
     same_camera_reconnect_confirm_ratio: float = Field(default=0.80, gt=0, le=1)
-    same_camera_reconnect_confirm_threshold: float = Field(default=0.50, gt=0, le=2)
+    same_camera_reconnect_confirm_threshold: float = Field(default=0.38, gt=0, le=2)
+    same_camera_reconnect_probation_windows: int = Field(default=2, ge=1, le=20)
+    same_camera_reconnect_retry_seconds: float = Field(default=2.0, ge=0, le=30)
     same_camera_conflict_continuity: float = Field(default=5.0, ge=0, le=300)
 
     min_reid_frames: int = Field(default=10, ge=1, le=64)
     offline_identity_mode: Literal['streaming', 'posthoc'] = 'streaming'
     offline_workers: int = Field(default=2, ge=1, le=4, strict=True)
+    offline_output_size: Literal['720p', '1080p', '1440p', 'source'] = '1080p'
     offline_gallery_size: int = Field(default=32, ge=1, le=256)
     offline_gallery_match: Literal['pairwise', 'bidirectional'] = 'bidirectional'
 
@@ -60,6 +72,8 @@ class TrackingOptions(BaseModel):
             raise ValueError('临界确认阈值不能大于常规跨镜匹配阈值。')
         if self.global_candidate_threshold < self.reid_threshold:
             raise ValueError('候选检索上限不能小于常规跨镜匹配阈值。')
+        if self.global_revalidate_adapt_threshold < self.reid_threshold:
+            raise ValueError('可疑视角入库上限不能小于常规匹配阈值。')
         return self
 
 

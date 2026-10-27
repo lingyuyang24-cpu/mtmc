@@ -21,11 +21,13 @@ from modules.showroom.client import TrackingClient
 from modules.showroom.geometry import calibrate, polygon_valid, project
 from modules.showroom.repository import Repository
 from modules.showroom.reports import bounds, build_report, generate, exclusive
+from modules.showroom.regions import _segment_visits
 from modules.showroom.schemas import LayoutCreate, StoreCreate
 from modules.showroom.service import Service
 from tracking_contracts.events import EventWriter, frame_event, read_page
 
 RUN = "a" * 32
+OFFLINE_RUN = "c" * 32
 AID = "b" * 32
 NOW = time.time()
 START = (
@@ -117,10 +119,27 @@ def job():
     }
 
 
+def offline_job():
+    return {
+        "id": OFFLINE_RUN,
+        "mode": "offline",
+        "status": "completed",
+        "created_at": START,
+        "finished_at": START + 10,
+        "cameras": [{"id": i, "name": f"视频 {i}"} for i in (0, 1)],
+        "artifacts": [
+            {"name": "tracks.jsonl", "size": 1000},
+            {"name": "id_mapping.json", "size": 1000},
+        ],
+    }
+
+
 class FakeClient:
     base_url = "http://127.0.0.1:8765"
 
     def __init__(self):
+        self.upload_count = 0
+        self.created_offline = False
         self.page = {
             "schema_version": 1,
             "available": True,
@@ -132,10 +151,37 @@ class FakeClient:
         }
 
     def jobs(self):
-        return [job()]
+        return [job(), offline_job()]
 
     def job(self, run):
-        return job()
+        return offline_job() if run == OFFLINE_RUN else job()
+
+    def health(self):
+        return {"max_upload_bytes": 1024 * 1024}
+
+    def upload_file(self, path, filename):
+        self.upload_count += 1
+        self.asserted_upload = path.read_bytes()
+        return {
+            "id": f"{self.upload_count:032x}",
+            "name": filename,
+            "size": path.stat().st_size,
+        }
+
+    def offline(self, upload_ids, options=None):
+        self.created_offline = True
+        self.offline_options = options
+        value = offline_job()
+        value["status"] = "starting"
+        value["message"] = "正在启动离线追踪。"
+        value["artifacts"] = []
+        return value
+
+    def stop_job(self, run):
+        value = offline_job()
+        value["status"] = "cancelled"
+        value["message"] = "任务已停止。"
+        return value
 
     def events(self, run, cursor):
         return self.page
@@ -144,6 +190,33 @@ class FakeClient:
         out = BytesIO()
         Image.new("RGB", (100, 100), "white").save(out, "JPEG")
         return out.getvalue()
+
+    def artifact_json(self, run, name):
+        return {
+            "frame_index_base": 1,
+            "identity_mode": "terminal_compatible",
+            "timing_mode": "capture_wall_clock",
+            "cameras": [
+                {"camera_id": i, "source": f"视频 {i}", "width": 100,
+                 "height": 100, "fps": 2, "frames": 20}
+                for i in (0, 1)
+            ],
+        }
+
+    def artifact_lines(self, run, name):
+        rows = [
+            {"camera_id": 0, "frame": 1, "timestamp": START, "local_id": 1,
+             "global_id": 7, "bbox": [15, 10, 25, 50], "feature_quality": .9},
+            {"camera_id": 0, "frame": 2, "timestamp": START + .5, "local_id": 1,
+             "global_id": 7, "bbox": [25, 10, 35, 50], "feature_quality": .8},
+            {"camera_id": 0, "frame": 20, "timestamp": START + 5, "local_id": 1,
+             "global_id": 7, "bbox": [35, 10, 45, 50], "feature_quality": 0},
+            {"camera_id": 1, "frame": 3, "timestamp": START + 6, "local_id": 4,
+             "global_id": 7, "bbox": [45, 10, 55, 50]},
+            {"camera_id": 0, "frame": 4, "timestamp": START + 7, "local_id": 2,
+             "global_id": None, "bbox": [15, 10, 25, 50], "feature_quality": .9},
+        ]
+        return iter(json.dumps(row) + "\n" for row in rows)
 
 
 class ContractTests(unittest.TestCase):
@@ -216,6 +289,22 @@ class GeometryTests(unittest.TestCase):
         self.assertEqual(b - a, 23 * 3600)
         a, b = bounds("2026-11-01", "America/New_York")
         self.assertEqual(b - a, 25 * 3600)
+
+    def test_region_visits_separate_unknown_and_long_gaps(self):
+        points = [
+            {"frame": 1, "time": 0.0, "x": 20, "y": 20},
+            {"frame": 2, "time": 0.1, "x": 20, "y": 20},
+            {"frame": 20, "time": 1.0, "x": 20, "y": 20},
+            {"frame": 80, "time": 3.5, "x": 20, "y": 20},
+            {"frame": 81, "time": 3.6, "x": 20, "y": 20},
+        ]
+        visits = _segment_visits(
+            points, [(0, 0), (50, 0), (50, 50), (0, 50)], 30, 2, 0
+        )
+        self.assertEqual(len(visits), 2)
+        self.assertAlmostEqual(visits[0]["dwell_seconds"], .1)
+        self.assertAlmostEqual(visits[0]["unknown_seconds"], .9)
+        self.assertAlmostEqual(visits[1]["dwell_seconds"], .1)
 
 
 class RepositoryTests(unittest.TestCase):
@@ -445,7 +534,8 @@ class RepositoryTests(unittest.TestCase):
 class APITests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
-        self.app = create_app(self.temp.name, FakeClient(), background=False)
+        self.upstream = FakeClient()
+        self.app = create_app(self.temp.name, self.upstream, background=False)
         self.client = TestClient(self.app)
         self.client.__enter__()
         self.headers = {"X-MTMC-Client": "web"}
@@ -492,6 +582,178 @@ class APITests(unittest.TestCase):
         self.assertIn("attachment", js.headers["content-disposition"])
         self.assertEqual(js.json()["revision"], p.json()["revision"])
         self.assertIn("展车分析", self.client.get("/").text)
+
+    def test_completed_offline_job_generates_and_serves_trajectory_json(self):
+        sid = self.post("/stores", {"name": "轨迹门店", "timezone": "UTC"}).json()["id"]
+        image = BytesIO()
+        Image.new("RGB", (100, 100), "white").save(image, format="PNG")
+        uploaded = self.client.post(
+            f"/api/showroom/v1/stores/{sid}/floorplans",
+            content=image.getvalue(), headers=self.headers,
+        ).json()
+        value = layout()
+        value["floorplan_id"] = uploaded["id"]
+        published = self.post(f"/stores/{sid}/layouts", value).json()
+
+        jobs = self.client.get(
+            "/api/showroom/v1/tracking/jobs?mode=offline"
+        ).json()["jobs"]
+        self.assertEqual([item["id"] for item in jobs], [OFFLINE_RUN])
+        response = self.post(f"/stores/{sid}/trajectories", {
+            "job_id": OFFLINE_RUN, "layout_version": published["version"]
+        })
+        self.assertEqual(response.status_code, 201, response.text)
+        document = response.json()
+        self.assertEqual(document["summary"]["identities"], 1)
+        self.assertEqual(document["summary"]["points"], 4)
+        self.assertEqual(document["summary"]["segments"], 3)
+        self.assertEqual(document["summary"]["rejected"]["unlinked"], 1)
+        self.assertEqual(document["trajectories"][0]["global_id"], 7)
+        self.assertEqual(document["trajectories"][0]["segments"][0]["points"][0]["x"], 2.0)
+
+        listing = self.client.get(
+            f"/api/showroom/v1/stores/{sid}/trajectories"
+        ).json()["trajectories"]
+        self.assertEqual(len(listing), 1)
+        path = (
+            f"/api/showroom/v1/stores/{sid}/trajectories/"
+            f"{OFFLINE_RUN}/{published['version']}"
+        )
+        self.assertEqual(self.client.get(path).json()["job_id"], OFFLINE_RUN)
+        download = self.client.get(path + "?download=true")
+        self.assertIn("attachment", download.headers["content-disposition"])
+
+    def test_direct_upload_tracks_then_automatically_generates_trajectory(self):
+        sid = self.post("/stores", {"name": "一键轨迹门店", "timezone": "UTC"}).json()["id"]
+        uploads = []
+        for index in range(2):
+            response = self.client.post(
+                f"/api/showroom/v1/tracking/uploads?filename=camera-{index}.mp4",
+                content=b"synthetic-video-" + bytes([index]),
+                headers={**self.headers, "Content-Type": "application/octet-stream"},
+            )
+            self.assertEqual(response.status_code, 201, response.text)
+            uploads.append({"upload_id": response.json()["id"], "camera_id": index})
+        self.assertEqual(list((Path(self.temp.name) / "proxy_uploads").iterdir()), [])
+
+        created = self.post(f"/stores/{sid}/trajectory-workflows", {
+            "generate_trajectory": True,
+            "offline_output_size": "1440p",
+            "videos": uploads,
+            "region_min_visit_seconds": 0.1,
+            "region_max_gap_seconds": 2,
+            "regions": [{
+                "id": "showroom_a",
+                "name": "展区 A",
+                "camera_id": 0,
+                "color": "#0f766e",
+                "polygon": [[0, 0], [.5, 0], [.5, 1], [0, 1]],
+            }],
+        })
+        self.assertEqual(created.status_code, 202, created.text)
+        self.assertEqual(
+            self.upstream.offline_options, {"offline_output_size": "1440p"}
+        )
+        self.assertEqual(created.json()["workflow"]["status"], "starting")
+        result = self.client.get(
+            f"/api/showroom/v1/stores/{sid}/trajectory-workflows/{OFFLINE_RUN}"
+        )
+        self.assertEqual(result.status_code, 200, result.text)
+        self.assertEqual(result.json()["workflow"]["status"], "completed")
+        self.assertEqual(result.json()["trajectory"]["mode"], "video")
+        trajectory = self.client.get(
+            f"/api/showroom/v1/stores/{sid}/trajectories/{OFFLINE_RUN}/video"
+        )
+        self.assertEqual(trajectory.status_code, 200)
+        self.assertEqual(trajectory.json()["type"], "offline_video_trajectories")
+        self.assertEqual(trajectory.json()["summary"]["points"], 4)
+        self.assertEqual(trajectory.json()["trajectories"][0]["cameras"], [0, 1])
+
+        analysis = self.client.get(
+            f"/api/showroom/v1/stores/{sid}/trajectories/{OFFLINE_RUN}/video/regions"
+        )
+        self.assertEqual(analysis.status_code, 200, analysis.text)
+        region = analysis.json()["analysis"]["regions"][0]
+        self.assertEqual(region["visitor_count"], 1)
+        self.assertEqual(region["visit_count"], 1)
+        self.assertAlmostEqual(region["total_dwell_seconds"], .5)
+        self.assertEqual(region["people"][0]["global_id"], 7)
+        saved = self.client.get(
+            f"/api/showroom/v1/stores/{sid}/trajectories/{OFFLINE_RUN}/video/regions"
+        )
+        self.assertEqual(saved.json()["analysis"]["regions"][0]["name"], "展区 A")
+        download = self.client.get(
+            f"/api/showroom/v1/stores/{sid}/trajectories/{OFFLINE_RUN}/video/regions"
+            "?download=true"
+        )
+        self.assertIn("attachment", download.headers["content-disposition"])
+
+        original_generated_at = trajectory.json()["generated_at"]
+        regenerated = self.post(f"/stores/{sid}/trajectories", {
+            "job_id": OFFLINE_RUN, "layout_version": None,
+        })
+        self.assertEqual(regenerated.status_code, 201, regenerated.text)
+        refreshed = self.client.get(
+            f"/api/showroom/v1/stores/{sid}/trajectories/{OFFLINE_RUN}/video/regions"
+        ).json()["analysis"]
+        self.assertEqual(
+            refreshed["source_trajectory_generated_at"],
+            regenerated.json()["generated_at"],
+        )
+        self.assertGreaterEqual(regenerated.json()["generated_at"], original_generated_at)
+
+        trajectory_path = (
+            Path(self.temp.name) / "trajectories" / sid / f"{OFFLINE_RUN}-video.json"
+        )
+        stale_document = json.loads(trajectory_path.read_text(encoding="utf-8"))
+        stale_document["generated_at"] += 1
+        trajectory_path.write_text(json.dumps(stale_document), encoding="utf-8")
+        repaired = self.post(
+            f"/stores/{sid}/trajectories/{OFFLINE_RUN}/video/regions/recompute", {}
+        )
+        self.assertEqual(repaired.status_code, 200, repaired.text)
+        self.assertEqual(
+            repaired.json()["source_trajectory_generated_at"],
+            stale_document["generated_at"],
+        )
+
+    def test_direct_upload_can_skip_trajectory_generation(self):
+        sid = self.post("/stores", {"name": "只做追踪", "timezone": "UTC"}).json()["id"]
+        created = self.post(f"/stores/{sid}/trajectory-workflows", {
+            "generate_trajectory": False,
+            "videos": [{"upload_id": "1" * 32, "camera_id": 0}],
+        })
+        self.assertEqual(created.status_code, 202, created.text)
+        self.assertEqual(
+            self.upstream.offline_options, {"offline_output_size": "1080p"}
+        )
+        result = self.client.get(
+            f"/api/showroom/v1/stores/{sid}/trajectory-workflows/{OFFLINE_RUN}"
+        )
+        self.assertEqual(result.status_code, 200, result.text)
+        self.assertEqual(result.json()["workflow"]["status"], "completed")
+        self.assertFalse(result.json()["workflow"]["generate"])
+        self.assertIsNone(result.json()["trajectory"])
+        self.assertEqual(
+            self.client.get(
+                f"/api/showroom/v1/stores/{sid}/trajectories/{OFFLINE_RUN}/video"
+            ).status_code,
+            404,
+        )
+
+    def test_preselected_region_must_match_uploaded_camera(self):
+        sid = self.post("/stores", {"name": "区域校验", "timezone": "UTC"}).json()["id"]
+        created = self.post(f"/stores/{sid}/trajectory-workflows", {
+            "generate_trajectory": True,
+            "videos": [{"upload_id": "1" * 32, "camera_id": 0}],
+            "regions": [{
+                "id": "wrong_camera",
+                "name": "错误摄像头",
+                "camera_id": 1,
+                "polygon": [[0, 0], [1, 0], [1, 1], [0, 1]],
+            }],
+        })
+        self.assertEqual(created.status_code, 422, created.text)
 
     def test_boundaries(self):
         prefix = "/api/showroom/v1"
@@ -563,6 +825,16 @@ class APITests(unittest.TestCase):
         self.assertIn('class="module-sidebar"', html)
         self.assertLess(html.index('id="nav-online"'), html.index('id="nav-offline"'))
         self.assertIn('aria-current="page"', html)
+        self.assertIn('开始离线处理', html)
+        self.assertIn('id="trajectory-videos"', html)
+        self.assertIn('id="trajectory-output-size"', html)
+        self.assertIn('value="1080p" selected', html)
+        self.assertIn('value="1440p"', html)
+        self.assertIn('id="generate-trajectory-option"', html)
+        self.assertIn('id="annotate-regions-option"', html)
+        self.assertIn('id="trajectory-region-setup"', html)
+        self.assertIn('id="trajectory-region-panel"', html)
+        self.assertNotIn('id="save-region-analysis"', html)
         css = self.client.get('/ui/module-nav.css')
         self.assertEqual(css.status_code, 200)
         self.assertIn('flex-direction: column', css.text)
@@ -582,12 +854,24 @@ class HTTPIntegrationTests(unittest.TestCase):
                 writer.close()
 
                 class Handler(BaseHTTPRequestHandler):
-                    def do_GET(self):
-                        response = source.get(self.path)
+                    def send(self, response):
                         self.send_response(response.status_code)
-                        self.send_header("Content-Type", "application/json")
+                        self.send_header(
+                            "Content-Type", response.headers.get("content-type", "application/json")
+                        )
                         self.end_headers()
                         self.wfile.write(response.content)
+
+                    def do_GET(self):
+                        self.send(source.get(self.path))
+
+                    def do_POST(self):
+                        size = int(self.headers.get("Content-Length", "0"))
+                        self.send(source.post(
+                            self.path,
+                            content=self.rfile.read(size),
+                            headers={"X-MTMC-Client": "web"},
+                        ))
 
                     def log_message(self, *args):
                         pass
@@ -598,6 +882,10 @@ class HTTPIntegrationTests(unittest.TestCase):
                 client = TrackingClient(f"http://127.0.0.1:{server.server_port}")
                 repo = Repository(root / "analytics")
                 try:
+                    sample = root / "sample.mp4"
+                    sample.write_bytes(b"synthetic-upload")
+                    uploaded = client.upload_file(sample, "sample.mp4")
+                    self.assertEqual(uploaded["name"], "sample.mp4")
                     sid = repo.create_store(
                         StoreCreate(name="HTTP集成测试", timezone="UTC").model_dump()
                     )["id"]

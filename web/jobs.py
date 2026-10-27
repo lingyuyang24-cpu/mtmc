@@ -5,6 +5,7 @@ import multiprocessing as mp
 import os
 from pathlib import Path
 import queue
+import shutil
 import threading
 import time
 import uuid
@@ -12,6 +13,14 @@ from web.media import FrameHub
 
 TERMINAL = {'completed', 'failed', 'cancelled'}
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def retention_seconds(name, default_hours):
+    try:
+        hours = float(os.environ.get(name, default_hours))
+    except ValueError:
+        hours = default_hours
+    return max(0., hours) * 3600
 
 
 def valid_id(value):
@@ -39,6 +48,9 @@ class JobManager:
         self.live_hubs = {}
         self.closed = False
         self.cancel_grace = cancel_grace
+        self.upload_retention = retention_seconds('MTMC_UPLOAD_RETENTION_HOURS', 168)
+        self.failed_job_retention = retention_seconds('MTMC_FAILED_JOB_RETENTION_HOURS', 168)
+        self.last_cleanup = 0.
         self.context = mp.get_context('spawn')
         if worker is None:
             from web.worker import run_worker
@@ -56,6 +68,7 @@ class JobManager:
                 self.jobs[job['id']] = job
             except (OSError, ValueError, KeyError):
                 continue
+        self.cleanup_expired()
         self.wake = threading.Event()
         self.thread = threading.Thread(target=self._monitor, daemon=True)
         self.thread.start()
@@ -77,6 +90,69 @@ class JobManager:
 
     def _save(self, job):
         write_json(self.directory(job['id']) / 'job.json', job)
+
+    def cleanup_expired(self, now=None):
+        """Remove stale uploads and old failed/cancelled jobs while idle."""
+        if getattr(self, 'active', None):
+            return
+        now = time.time() if now is None else now
+        uploads = self.root / 'uploads'
+        if self.upload_retention:
+            for metadata_path in uploads.glob('*.json'):
+                try:
+                    metadata = json.loads(metadata_path.read_text(encoding='utf-8'))
+                    upload_id = metadata['id']
+                    suffix = metadata['suffix']
+                    created_at = float(metadata.get('created_at', metadata_path.stat().st_mtime))
+                    if not valid_id(upload_id) or now - created_at < self.upload_retention:
+                        continue
+                    source = uploads / f'{upload_id}{suffix}'
+                    if source.parent == uploads:
+                        source.unlink(missing_ok=True)
+                    metadata_path.unlink(missing_ok=True)
+                except (OSError, ValueError, KeyError, TypeError):
+                    continue
+            for partial in uploads.glob('*.part'):
+                try:
+                    if now - partial.stat().st_mtime >= self.upload_retention:
+                        partial.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        jobs_root = self.root / 'jobs'
+        for job_id, job in list(self.jobs.items()):
+            if job.get('status') in TERMINAL:
+                previews = self.directory(job_id) / 'previews'
+                newest = {}
+                for preview in previews.glob('*-*.jpg'):
+                    try:
+                        camera, version = preview.stem.rsplit('-', 1)
+                        version = int(version)
+                    except ValueError:
+                        continue
+                    previous = newest.get(camera)
+                    if previous is None or version > previous[0]:
+                        newest[camera] = (version, preview)
+                retained = {item[1] for item in newest.values()}
+                for preview in previews.glob('*-*.jpg'):
+                    if preview not in retained:
+                        try:
+                            preview.unlink(missing_ok=True)
+                        except PermissionError:
+                            pass
+        if self.failed_job_retention:
+            for job_id, job in list(self.jobs.items()):
+                finished = job.get('finished_at')
+                try:
+                    expired = finished and now - float(finished) >= self.failed_job_retention
+                except (TypeError, ValueError):
+                    expired = False
+                if job.get('status') not in ('failed', 'cancelled') or not expired:
+                    continue
+                directory = self.directory(job_id)
+                if directory.parent == jobs_root:
+                    shutil.rmtree(directory, ignore_errors=True)
+                self.jobs.pop(job_id, None)
+        self.last_cleanup = now
 
     def create(self, mode, sources, names, options):
         with self.lock:
@@ -151,6 +227,8 @@ class JobManager:
             with self.lock:
                 active = self.active
                 if not active:
+                    if time.time() - self.last_cleanup >= 3600:
+                        self.cleanup_expired()
                     continue
                 job = self.jobs[active['id']]
                 # 视频和状态分开传输，视频拥堵不阻塞取消/状态事件。
