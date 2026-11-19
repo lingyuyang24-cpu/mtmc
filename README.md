@@ -535,3 +535,7 @@ python serve_showroom.py --tracking-url http://127.0.0.1:8765
 - [FastAPI 静态文件文档](https://fastapi.tiangolo.com/tutorial/static-files/) 与 [服务生命周期文档](https://fastapi.tiangolo.com/advanced/events/)
 
 部署或商用前，请分别核对各模型、权重、代码和训练数据的许可证与使用条件。
+
+
+
+
