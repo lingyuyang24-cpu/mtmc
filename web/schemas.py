@@ -7,6 +7,8 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 class TrackingOptions(BaseModel):
     model_config = ConfigDict(extra='forbid', allow_inf_nan=False)
 
+    tracking_version: Literal['original', 'crossmot_original', 'gmt'] = 'original'
+
     # Defaults mirror start_accuracy.ps1 so Web and terminal runs begin from
     # the same reviewed high-accuracy profile.
     confidence: float = Field(default=0.20, ge=0.05, le=1)
@@ -66,6 +68,8 @@ class TrackingOptions(BaseModel):
 
     @model_validator(mode='after')
     def validate_related_thresholds(self):
+        if self.tracking_version != 'original':
+            return self
         if self.global_reid_strong_threshold > self.reid_threshold:
             raise ValueError('强匹配阈值不能大于常规跨镜匹配阈值。')
         if self.global_borderline_confirm_threshold > self.reid_threshold:

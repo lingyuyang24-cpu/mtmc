@@ -1,4 +1,5 @@
 """复用项目检测、Deep SORT 与身份融合逻辑的 Web 推理流程。"""
+from collections import Counter, deque
 import json
 from pathlib import Path
 import random
@@ -773,8 +774,24 @@ def run_offline(spec, detector, encoder, reporter, *, model_factory=None):
         raise
 
 
-def run_online(spec, detector, encoder, reporter):
+class OnlineIdentityConfirmation:
+    """Confirm a GMT identity after detections in three of five updates."""
+
+    def __init__(self):
+        self.recent = deque(maxlen=5)
+        self.confirmed = set()
+
+    def update(self, results):
+        identities = {track['global_id'] for tracks in results for track in tracks}
+        self.recent.append(identities - self.confirmed)
+        occurrences = Counter(identity for batch in self.recent for identity in batch)
+        self.confirmed.update(identity for identity, count in occurrences.items() if count >= 3)
+        return self.confirmed
+
+
+def run_online(spec, detector, encoder, reporter, *, engine=None):
     from web.recording import OnlineRecording
+    from web.identity_status import PublishedIdentityNumbers
     from tracking_contracts.events import EventWriter, frame_event
     sources, options = spec['sources'], spec['options']
     args = build_stream_args(sources, options)
@@ -782,11 +799,16 @@ def run_online(spec, detector, encoder, reporter):
     # capture is opened.  In particular, RTSP defaults to TCP so cameras that
     # do not deliver usable UDP packets do not sit at decoded_frames == 0.
     configure_ffmpeg_low_latency(args)
-    trackers = [CameraTracker(i, detector, encoder, args) for i in range(len(sources))]
-    global_ids = build_global_id_manager(args)
+    trackers = [CameraTracker(i, detector, encoder, args) for i in range(len(sources))] if engine is None else None
+    global_ids = build_global_id_manager(args) if engine is None else None
+    confirmation = OnlineIdentityConfirmation() if options.get('tracking_version') == 'gmt' else None
+    published = PublishedIdentityNumbers() if confirmation is not None else None
+    pending = {}
+    seen_identities = set()
     publishers = [LivePublisher(i, spec.get('live_queue')) for i in range(len(sources))]
     clock_origin = time.time()
-    readers = [LatestFrameReader(source, i, stream_timeout_ms=3000, buffer_size=0, stream_mode='queue',
+    stream_mode = 'queue' if engine is None else 'latest'
+    readers = [LatestFrameReader(source, i, stream_timeout_ms=3000, buffer_size=0, stream_mode=stream_mode,
                                 queue_size=30, queue_max_bytes=64*1024*1024,
                                 queue_overflow='drop_oldest', frame_observer=publishers[i].submit,
                                 clock_origin=clock_origin)
@@ -797,6 +819,63 @@ def run_online(spec, detector, encoder, reporter):
     event_writer = EventWriter(Path(spec['directory'])/'events', Path(spec['directory']).name)
     last_health = 0.
     recording = OnlineRecording(spec['directory'], len(sources))
+    def read_camera(camera_id, reader):
+        ok, frame, timestamp, seq = reader.read()
+        camera = reporter.state['cameras'][camera_id]
+        capture_stats = reader.stats()
+        camera.update(capture_stats)
+        camera.update(preview_dropped=publishers[camera_id].dropped,
+                      published_frames=publishers[camera_id].published)
+        if not ok or seq == last_seq[camera_id]:
+            capture_idle = (time.time() - capture_stats['last_capture_time']
+                            if capture_stats.get('last_capture_time') else time.monotonic() - last_seen[camera_id])
+            if capture_idle > 5:
+                camera['status'] = 'reconnecting'
+            return None
+        last_seq[camera_id], last_seen[camera_id] = seq, time.monotonic()
+        return frame, timestamp, seq, capture_stats
+
+    def process_frames():
+        if engine is None:
+            for view, reader in enumerate(readers):
+                reporter.check()
+                item = read_camera(view, reader)
+                if item is None:
+                    continue
+                frame, timestamp, *_ = item
+                tracks = trackers[view].process(frame, timestamp)
+                assignments = global_ids.update_camera(view, tracks, timestamp)
+                yield view, item, tracks, assignments
+            return
+        for view, reader in enumerate(readers):
+            reporter.check()
+            if view not in pending:
+                item = read_camera(view, reader)
+                if item is not None:
+                    pending[view] = item
+        if not pending:
+            return
+        first = min(pending, key=lambda view: pending[view][1])
+        if len(pending) < len(readers) and time.monotonic() - last_seen[first] < .12:
+            return
+        cutoff = pending[first][1] + .05
+        ready = {view: pending.pop(view) for view in sorted(pending) if pending[view][1] <= cutoff}
+        synchronized = [ready[view][0] if view in ready else None for view in range(len(readers))]
+        results = engine.update(synchronized)
+        confirmed = confirmation.update(results) if confirmation is not None else None
+        if published is not None:
+            published.confirm(confirmed - published.numbers.keys())
+        for view, item in ready.items():
+            tracks = results[view]
+            assignments = {
+                track['local_id']: (published.get(track['global_id']) if published is not None else track['global_id'])
+                for track in tracks
+            }
+            seen_identities.update(gid for gid in assignments.values() if gid is not None)
+            yield view, item, tracks, assignments
+        if engine.diagnostics is not None:
+            reporter.state['tracking_diagnostics'] = {**engine.diagnostics, 'published_ids': len(seen_identities)}
+
     try:
         for publisher in publishers:
             publisher.start()
@@ -806,34 +885,25 @@ def run_online(spec, detector, encoder, reporter):
             while True:
                 reporter.check()
                 changed = False
-                for camera_id, (reader, tracker) in enumerate(zip(readers, trackers)):
-                    reporter.check()
-                    ok, frame, timestamp, seq = reader.read()
+                for camera_id, item, tracks, assignments in process_frames():
+                    frame, timestamp, seq, capture_stats = item
                     camera = reporter.state['cameras'][camera_id]
-                    capture_stats = reader.stats()
-                    camera.update(capture_stats)
-                    camera.update(preview_dropped=publishers[camera_id].dropped,
-                                  published_frames=publishers[camera_id].published)
-                    if not ok or seq == last_seq[camera_id]:
-                        capture_idle = (time.time()-capture_stats['last_capture_time']
-                                        if capture_stats.get('last_capture_time') else time.monotonic()-last_seen[camera_id])
-                        if capture_idle > 5:
-                            camera['status'] = 'reconnecting'
-                        continue
-                    last_seq[camera_id], last_seen[camera_id] = seq, time.monotonic()
                     # 原画发布队列也引用此帧；标注必须使用副本，避免跨线程读写像素。
                     frame = frame.copy()
                     camera['source_width'], camera['source_height'] = frame.shape[1], frame.shape[0]
-                    tracks = tracker.process(frame, timestamp)
-                    assignments = global_ids.update_camera(camera_id, tracks, timestamp)
                     event_writer.submit(frame_event(camera_id, seq, timestamp, frame.shape[1],
                                                     frame.shape[0], tracks, assignments, capture_stats))
                     for track in tracks:
                         gid = assignments[track['local_id']]
-                        log.write(json.dumps({'camera_id': camera_id, 'frame': seq, 'timestamp': timestamp,
-                                              'local_id': track['local_id'], 'global_id': gid,
-                                              'bbox': track['bbox'], 'feature_quality': track['feature_quality']}) + '\n')
-                        draw_global_track(frame, track['bbox'], gid, show_pending=True)
+                        row = {'camera_id': camera_id, 'frame': seq, 'timestamp': timestamp,
+                               'local_id': track['local_id'], 'global_id': gid,
+                               'bbox': track['bbox'], 'feature_quality': track['feature_quality'],
+                               'feature_quality_reason': track.get('feature_quality_reason', 'unknown')}
+                        if published is not None:
+                            row['model_global_id'] = track['global_id']
+                        log.write(json.dumps(row) + '\n')
+                        draw_global_track(frame, tuple(map(round, track['bbox'])), gid, local_id=track['local_id'],
+                                          show_pending=True)
                     frames += 1
                     changed = True
                     camera['inference_age_ms'] = max(0, round((time.time()-timestamp)*1000))
@@ -854,8 +924,10 @@ def run_online(spec, detector, encoder, reporter):
                         if reader.stats().get('last_capture_time') else now-last_seen[i]) > 30
                        for i, reader in enumerate(readers)):
                     raise RuntimeError('所有视频流连续 30 秒没有新画面，请检查地址、账号、网络与流编码。')
-                global_ids.cleanup(time.time())
-                reporter.emit(processed_frames=frames, identity_count=len(global_ids.global_tracks),
+                if global_ids is not None:
+                    global_ids.cleanup(time.time())
+                identity_count = len(global_ids.global_tracks) if global_ids is not None else len(seen_identities)
+                reporter.emit(processed_frames=frames, identity_count=identity_count,
                               message='连续原画与模型标注独立显示；原画流畅不代表每帧均完成推理。')
                 if changed:
                     log.flush()

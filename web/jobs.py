@@ -165,7 +165,7 @@ class JobManager:
             (directory / 'artifacts').mkdir()
             job = {'id': job_id, 'mode': mode, 'status': 'starting',
                    'created_at': time.time(), 'finished_at': None,
-                   'message': '正在加载检测与 ReID 模型…', 'error': None,
+                   'message': '正在加载追踪模型…', 'error': None,
                    'progress': None, 'processed_frames': 0, 'total_frames': None,
                    'identity_count': 0, 'fps': 0, 'options': options,
                    'cameras': [{'id': i, 'name': name, 'status': 'waiting', 'frames': 0,

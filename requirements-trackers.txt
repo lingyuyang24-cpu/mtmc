@@ -1,0 +1,12 @@
+# Optional inference dependencies for a working MTMC CUDA environment.
+matplotlib
+pandas
+scikit-learn
+tqdm
+fvcore
+iopath
+omegaconf
+pycocotools
+termcolor
+tabulate
+cloudpickle

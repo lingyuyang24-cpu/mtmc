@@ -16,7 +16,7 @@ from fastapi.testclient import TestClient
 
 from web.app import create_app
 from web.jobs import JobManager, TERMINAL, write_json
-from web.pipeline import (build_global_id_manager, build_stream_args, fit_output_frame,
+from web.pipeline import (OnlineIdentityConfirmation, build_global_id_manager, build_stream_args, fit_output_frame,
                           output_dimensions, run_offline, run_online)
 from web.schemas import TrackingOptions
 from web.worker import Cancelled, Reporter
@@ -45,6 +45,27 @@ class NumberInputParser(HTMLParser):
 
 
 class ParameterTests(unittest.TestCase):
+    def test_gmt_confirms_repeated_identity_across_frame_groups(self):
+        gate = OnlineIdentityConfirmation()
+        person = {'global_id': 27}
+        transient = {'global_id': 28}
+        self.assertEqual(gate.update([[person, transient], [person]]), set())
+        self.assertEqual(gate.update([[person], []]), set())
+        self.assertEqual(gate.update([[], []]), set())
+        self.assertEqual(gate.update([[], [person]]), {27})
+        for _ in range(5):
+            gate.update([[], []])
+        self.assertEqual(gate.update([[person, transient], []]), {27})
+
+    def test_gmt_does_not_confirm_scattered_detections_outside_window(self):
+        gate = OnlineIdentityConfirmation()
+        person = {'global_id': 27}
+        gate.update([[person]])
+        for _ in range(4):
+            gate.update([[]])
+        self.assertEqual(gate.update([[person]]), set())
+        self.assertEqual(gate.update([[person]]), set())
+
     def test_frontend_number_defaults_pass_native_form_validation(self):
         parser = NumberInputParser()
         parser.feed((Path(__file__).parents[1] / 'web/static/index.html').read_text(encoding='utf-8'))

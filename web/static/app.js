@@ -3,6 +3,7 @@ const $ = id => document.getElementById(id);
 const terminal = new Set(['completed', 'failed', 'cancelled']);
 const statusText = {starting:'加载模型', running:'追踪中', stopping:'停止中', completed:'已完成', failed:'失败', cancelled:'已停止'};
 const cameraText = {waiting:'等待处理', loading:'加载独立模型', running:'追踪中', reconnecting:'无新帧 · 重连中', fusing:'等待融合', rendering:'输出全局 ID', completed:'已完成'};
+const trackingNames = {original:'原版 MTMC', crossmot_original:'CrossMOT 原版（MVTracker）', gmt:'新版 GMT'};
 const state = {mode:'online', streams:[''], files:[], selected:null, jobs:[], busy:false, online:false, refreshing:false, uploads:new Map(), cards:new Map(), limit:0};
 function node(tag, className, text) {const n=document.createElement(tag); if(className)n.className=className; if(text!==undefined)n.textContent=text; return n;}
 function errorText(data) {return Array.isArray(data.detail) ? data.detail.map(e=>`${e.loc?.slice(1).join('.')}：${e.msg}`).join('；') : data.detail || '请求失败，请稍后重试。';}
@@ -26,6 +27,18 @@ function updateControls() {
     container.querySelectorAll('input,select,button').forEach(el=>el.disabled=state.busy||inactive);
   });
   syncOfflineIdentityMode();
+  const version=$('tracking-version').value;
+  const original=version==='original';
+  $('original-parameters').hidden=!original;
+  $('original-parameters').querySelectorAll('input,select,button').forEach(el=>{
+    if(!original)el.disabled=true;
+  });
+  $('model-tag').textContent=original?'YOLO11 + Deep SORT + TransReID':trackingNames[version];
+  if(state.online&&state.health){
+    const ready=state.health.tracking_versions_ready?.[version]??(original&&state.health.model_files_ready);
+    $('health').textContent=ready?'服务已连接 · 权重就绪':'服务已连接 · 请配置本地模型';
+    $('health').className='connection connected';
+  }
   $('start').textContent=state.busy ? '正在提交…' : activeJob() ? '请等待或停止当前任务' : state.mode==='online' ? '开始在线追踪 →' : '开始离线追踪 →';
   $('stop').disabled=state.busy || state.selected?.status==='stopping';
 }
@@ -96,6 +109,7 @@ function upload(file, index, total) {
 function selectedOptions() {
   const options={};
   document.querySelectorAll('[data-option]').forEach(el=>{
+    if($('tracking-version').value!=='original'&&el.closest('#original-parameters'))return;
     const type=el.dataset.type||'float';
     options[el.dataset.option]=type==='string'?el.value:type==='bool'?el.value==='true':type==='int'?Number.parseInt(el.value,10):Number(el.value);
   });
@@ -104,6 +118,7 @@ function selectedOptions() {
 
 function restoreAccuracyPreset() {
   document.querySelectorAll('[data-option]').forEach(el=>{
+    if(!el.closest('#original-parameters'))return;
     el.value=el.tagName==='SELECT'?(el.querySelector('option[selected]')?.value||el.options[0].value):el.defaultValue;
   });
   showError('form-error');
@@ -167,7 +182,8 @@ function clearCards() {
 function selectJob(job) {if(state.selected?.id!==job.id)clearCards();state.selected=job;renderJob(job);renderHistory();}
 function renderJob(job) {
   state.selected=job;
-  $('task-label').textContent=`${job.mode==='online'?'实时在线':'离线视频'} · ${new Date(job.created_at*1000).toLocaleString('zh-CN',{hour12:false})}`;
+  const version=trackingNames[job.options?.tracking_version]||trackingNames.original;
+  $('task-label').textContent=`${job.mode==='online'?'实时在线':'离线视频'} · ${version} · ${new Date(job.created_at*1000).toLocaleString('zh-CN',{hour12:false})}`;
   $('task-status').textContent=statusText[job.status]||job.status;$('task-status').className=`badge ${job.status}`;
   $('stop').hidden=terminal.has(job.status);
   $('metric-cameras').textContent=job.cameras.length;$('metric-frames').textContent=job.processed_frames.toLocaleString();
@@ -230,7 +246,10 @@ function renderJob(job) {
     card.status.textContent=`${cameraStatus} · ${camera.frames} 帧`;
     if(job.mode==='online') {
       card.liveLabel.hidden=false;card.annotationLabel.hidden=false;
-      card.annotationLabel.textContent=`模型标注 · 已收 ${camera.decoded_frames??0} 帧 / 已推理 ${camera.frames} 帧 / 缓冲 ${camera.inference_queue??0} 帧 / 推理溢出 ${camera.inference_skipped??0} 帧 / 播放发布丢帧 ${camera.preview_dropped??0} 帧 · 标注耗时 ${camera.inference_age_ms??0} ms`;
+      const sampled=job.options?.tracking_version&&job.options.tracking_version!=='original';
+      const inputStatus=sampled?`采样跳过 ${camera.inference_skipped??0} 帧`:
+        `缓冲 ${camera.inference_queue??0} 帧 / 推理溢出 ${camera.inference_skipped??0} 帧`;
+      card.annotationLabel.textContent=`模型标注 · 已收 ${camera.decoded_frames??0} 帧 / 已推理 ${camera.frames} 帧 / ${inputStatus} / 播放发布丢帧 ${camera.preview_dropped??0} 帧 · 标注延迟 ${camera.inference_age_ms??0} ms`;
       if(!terminal.has(job.status)&&!card.livePlayer)card.livePlayer=new LiveCanvasPlayer(card.canvas,card.liveLabel,`/api/jobs/${job.id}/cameras/${camera.id}/live`);
       if(terminal.has(job.status)){card.livePlayer?.stop();card.liveLabel.textContent='连续原画已停止；下方为最后一次模型标注';}
     }
@@ -257,11 +276,10 @@ async function refresh() {
   if(state.refreshing)return;state.refreshing=true;
   try{
     const [health,result]=await Promise.all([api('/api/health'),api('/api/jobs')]);
-    state.online=true;state.limit=health.max_upload_bytes;state.jobs=result.jobs;
+    state.online=true;state.health=health;state.limit=health.max_upload_bytes;state.jobs=result.jobs;
     $('showroom-link').removeAttribute('href');
     if(health.showroom_url){try{const url=new URL(health.showroom_url);if(['http:','https:'].includes(url.protocol))$('showroom-link').href=url.href;}catch{}}
     $('showroom-link').title=$('showroom-link').hasAttribute('href')?'切换至独立展车分析':'请通过 --showroom-url 配置展车服务入口';
-    $('health').textContent=health.model_files_ready?'服务已连接 · 权重就绪':'服务已连接 · 请配置本地模型';$('health').className='connection connected';
     let selected=state.jobs.find(j=>j.id===state.selected?.id);
     if(!selected&&state.selected)selected=await api(`/api/jobs/${state.selected.id}`);
     if(selected&&selected.mode===state.mode)renderJob(selected);
@@ -281,6 +299,7 @@ $('dropzone').ondragleave=()=>$('dropzone').classList.remove('drag');
 $('dropzone').ondrop=e=>{e.preventDefault();$('dropzone').classList.remove('drag');addFiles(e.dataTransfer.files);};
 $('job-form').onsubmit=submit;$('refresh').onclick=refresh;$('accuracy-preset').onclick=restoreAccuracyPreset;
 $('offline-identity-mode').onchange=updateControls;
+$('tracking-version').onchange=updateControls;
 $('stop').onclick=async()=>{if(!state.selected)return;try{setBusy(true);const job=await api(`/api/jobs/${state.selected.id}/stop`,{method:'POST'});renderJob(job);}catch(e){showError('task-error',e.message);}finally{setBusy(false);}};
 renderStreams();setMode(new URLSearchParams(location.search).get('mode'));poll();
 window.addEventListener('pagehide',clearCards);

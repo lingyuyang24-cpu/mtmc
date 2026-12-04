@@ -70,6 +70,39 @@ python -c "from ultralytics import YOLO; YOLO('yolo11l.pt')"
 
 左侧纵向导航依次为“实时在线”“离线追踪”“展车分析”，当前模块高亮，右侧显示对应内容。在线／离线在当前工作台切换并保留已填写的流地址和已选文件；展车入口切换到独立服务，展车页面也提供相同的左侧导航。切换模块不会停止后台任务。可通过 `/?mode=online` 或 `/?mode=offline` 直接进入对应追踪模块。未配置展车服务地址时，展车入口仍显示但不可用，配置方式见第 8 节。
 
+### 选择追踪版本
+
+实时在线和离线追踪共用“追踪版本”选择器，每个任务从下面三种方案中选择一种。
+
+| 网页选项 | 检测 | 特征与身份关联 | 接入代码 |
+| --- | --- | --- | --- |
+| 原版 MTMC（Legacy，默认） | YOLO11 | TransReID、DeepSORT、Legacy 全局身份管理 | [pipeline.py](web/pipeline.py) |
+| CrossMOT 原版（MVTracker） | CrossMOT | 作者的单镜和跨镜特征与 MVTracker | [tracking_engines.py](web/tracking_engines.py) |
+| 新版 GMT | GMT | GMT 特征与 GTA | [tracking_engines.py](web/tracking_engines.py) |
+
+#### 已能运行 Legacy 时，启用 CrossMOT 原版与 GMT
+
+拉取项目更新后，CrossMOT 和 GMT 的推理源码已随仓库提供。把另行收到的两个权重放到以下位置，再在原来的 Python 环境中运行 `python serve.py`。
+
+| 网页追踪版本 | 权重放置位置（相对仓库根目录） |
+| --- | --- |
+| CrossMOT 原版（MVTracker） | `external/trackers/CrossMOT_repro/CrossMOT/models/model_last/model_last.pth` |
+| 新版 GMT | `external/trackers/GMT_repro/weights/GMT_DIVO.pth` |
+
+缺少目录时先创建目录。权重留在本地，由 Git 忽略。CrossMOT 和 GMT 需要可用的 NVIDIA CUDA 环境；已有 CUDA 版 PyTorch 与 torchvision 可继续使用。如果点击开始追踪时提示缺少 Python 库，在同一个环境中补装后重试：
+
+```bash
+python -m pip install -r requirements-trackers.txt
+```
+
+已有其它目录中的模型可继续使用 `MTMC_CROSSMOT_ROOT`、`MTMC_CROSSMOT_WEIGHTS`、`MTMC_GMT_ROOT`、`MTMC_GMT_WEIGHTS` 指定位置。如果已有独立的模型环境，可通过 `MTMC_EXTERNAL_TRACKER_PYTHON` 指定其 Python。源码版本与兼容改动见[第三方源码说明](external/trackers/README.md)。
+
+CrossMOT 和 GMT 离线按各视频从开头计时的相对时间配对画面，导出保留各自源视频的时间和帧号。多机位同时拍摄的素材需提前对齐。CrossMOT 的在线和离线任务同时记录检测、关联耗时和已分配的身份数。
+
+Windows 上的 CrossMOT 使用共享内存传送原始帧。离线追踪同时预读每路下一张已消耗的画面。该路径保留视频配对、检测和匹配顺序，前端诊断中的解码耗时表示追踪线程实际等待解码的时间。
+
+离线按各视频的相对时间配对，因此请从同一录制时刻裁齐各路起点。两套新增方案在线取各路最新画面，按接收时间配对，暂时缺画的摄像头在后续画面抵达后继续参与。GMT 在线身份需要在最近五次关联中至少出现三次才发布为 GID，确认前显示灰色框。GMT 离线成片应用模型配置中的最短轨迹筛选。两套新增方案可使用网页的离线视频清晰度设置，追踪参数来自各自的模型配置。
+
 ### 实时在线追踪
 
 1. 选择“实时在线”。

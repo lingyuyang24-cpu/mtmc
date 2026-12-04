@@ -5,7 +5,7 @@
   <title>MTMC · 多摄像头追踪工作台</title>
   <meta name="description" content="实时多路视频流追踪与离线视频跨摄像头身份关联。">
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230d1829'/%3E%3Cpath d='M6 13V6h7M19 6h7v7M26 19v7h-7M13 26H6v-7' fill='none' stroke='%2361dacb' stroke-width='3'/%3E%3C/svg%3E">
-  <link rel="stylesheet" href="/static/style.css?v=accuracy-5"><link rel="stylesheet" href="/ui/module-nav.css?v=1"><script src="/static/media.js" defer></script><script src="/static/app.js?v=accuracy-5" defer></script>
+  <link rel="stylesheet" href="/static/style.css?v=accuracy-5"><link rel="stylesheet" href="/ui/module-nav.css?v=1"><script src="/static/media.js" defer></script><script src="/static/app.js?v=tracking-versions-5" defer></script>
 </head>
 <body>
 <header class="topbar"><a class="brand" href="/" aria-label="MTMC 首页"><span class="brand-icon">⌗</span><strong>MTMC</strong><span class="brand-sub">多摄像头追踪工作台</span></a><span id="health" class="connection">正在连接后端…</span></header>
@@ -20,14 +20,19 @@
   <p class="module-note">独立模块 · 统一入口<br>切换页面不停止后台任务</p>
 </aside>
 <main>
-  <div class="page-heading"><div><p class="eyebrow">TRACKING WORKSPACE</p><h1>让每个视角，关联同一个人。</h1></div><span class="model-tag">YOLO11 + Deep SORT + TransReID</span></div>
+  <div class="page-heading"><div><p class="eyebrow">TRACKING WORKSPACE</p><h1>让每个视角，关联同一个人。</h1></div><span id="model-tag" class="model-tag">YOLO11 + Deep SORT + TransReID</span></div>
   <div class="workspace">
     <aside class="configuration">
       <form id="job-form">
         <div class="form-heading"><h2 id="source-title">接入视频流</h2><span class="step">01 / 输入源</span></div>
         <section id="online-panel" aria-labelledby="online-tab"><p class="muted">支持 RTSP、HTTP 和 HTTPS。每个地址对应一个摄像头。</p><div id="streams"></div><button id="add-stream" class="secondary full" type="button">＋ 添加视频流</button></section>
         <section id="offline-panel" aria-labelledby="offline-tab" hidden><p class="muted">一次选择多个视频，也可继续添加。每个文件视为一个摄像头。</p><label class="upload-zone" id="dropzone"><span class="upload-symbol">↥</span><strong>选择或拖入视频文件</strong><span>MP4 · AVI · MOV · MKV · WEBM · M4V</span><input id="files" type="file" accept=".mp4,.avi,.mov,.mkv,.webm,.m4v" multiple></label><div id="file-list"></div><div class="field"><label for="offline-output-size">生成视频清晰度<small>只影响结果视频，检测和匹配始终使用原画</small></label><select id="offline-output-size" data-option="offline_output_size" data-type="string"><option value="720p">流畅 · 最高 1280×720（文件较小）</option><option value="1080p" selected>清晰 · 最高 1920×1080（推荐）</option><option value="1440p">超清 · 最高 2560×1440（文件较大）</option><option value="source">各路原画 · 保持源分辨率（文件最大）</option></select></div></section>
-        <details class="parameters" open>
+        <div class="field"><label for="tracking-version">追踪版本</label><select id="tracking-version" data-option="tracking_version" data-type="string">
+          <option value="original" selected>原版 MTMC</option>
+          <option value="crossmot_original">CrossMOT 原版（MVTracker）</option>
+          <option value="gmt">新版 GMT</option>
+        </select></div>
+        <details id="original-parameters" class="parameters" open>
           <summary>追踪参数 <span>02 / 高准确率</span></summary>
           <div class="parameter-toolbar"><p>默认值已与 <code>start_accuracy.ps1</code> 对齐。</p><button id="accuracy-preset" class="text-button" type="button">恢复推荐值</button></div>
 

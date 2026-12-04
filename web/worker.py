@@ -70,11 +70,16 @@ class Reporter:
         except queue.Full:
             pass
 
-    def preview(self, camera_id, frame, frame_num, tracks, status='running', force=False):
+    def preview_due(self, camera_id):
+        return time.monotonic() - self.last_preview.get(camera_id, 0) >= .3
+
+    def preview(self, camera_id, frame, frame_num, tracks, status='running', force=False, skip_image=False):
         import cv2
         self.check()
         camera = self.state['cameras'][camera_id]
         camera.update(frames=frame_num, tracks=tracks, status=status)
+        if skip_image:
+            return
         now = time.monotonic()
         if force or now - self.last_preview.get(camera_id, 0) >= .3:
             height, width = frame.shape[:2]
@@ -163,7 +168,19 @@ def run_worker(spec, events, cancel):
         import torch
         torch.set_num_threads(max(1, int(os.environ.get('MTMC_CPU_THREADS', '2'))))
         from web.pipeline import run_offline, run_online
-        if spec['mode'] == 'offline':
+        version = spec['options'].get('tracking_version', 'original')
+        if version != 'original':
+            from web.engine_process import open_engine
+            with open_engine(version, len(spec['sources'])) as engine:
+                reporter.check()
+                reporter.started = time.monotonic()
+                reporter.emit(force=True)
+                if spec['mode'] == 'offline':
+                    from web.external_offline import run_external_offline
+                    run_external_offline(spec, engine, reporter)
+                else:
+                    run_online(spec, None, None, reporter, engine=engine)
+        elif spec['mode'] == 'offline':
             run_offline(spec, None, None, reporter, model_factory=lambda: load_models(spec, reporter.check))
         else:
             detector, encoder = load_models(spec, reporter.check)
@@ -171,7 +188,8 @@ def run_worker(spec, events, cancel):
             reporter.emit(force=True)
             run_online(spec, detector, encoder, reporter)
         reporter.prune_previews()
-        reporter.emit(force=True, status='completed', message='追踪完成，结果可下载。',
+        reporter.emit(force=True, status='completed',
+                      message=reporter.state.get('result_note', '追踪完成，结果可下载。'),
                       progress=100 if spec['mode'] == 'offline' else None,
                       artifacts=reporter.artifacts())
     except Cancelled:

@@ -91,11 +91,21 @@ def create_app(data_root=None, worker=None, max_upload_bytes=None):
 
     @app.get('/api/health')
     def health():
+        from web.engine_process import engine_paths, external_python
         detector = Path(os.environ.get('MTMC_DETECTOR', ROOT / 'yolo11l.pt'))
         reid = Path(os.environ.get('MTMC_TRANSREID_WEIGHTS', ROOT / 'external/transreid/weights/vit_transreid_msmt.pth'))
         repo = Path(os.environ.get('MTMC_TRANSREID_REPO', ROOT / 'external/transreid/repo'))
         active = app.state.manager.active
-        return {'status': 'ok', 'model_files_ready': detector.is_file() and reid.is_file() and (repo / 'model').is_dir(),
+        original_ready = detector.is_file() and reid.is_file() and (repo / 'model').is_dir()
+        versions_ready = {'original': original_ready}
+        for version, entry in (
+            ('crossmot_original', 'CrossMOT/src/lib/deep_sort/mvtracker.py'),
+            ('gmt', 'GMT/configs/DIVO_test.yaml'),
+        ):
+            folder, weights = engine_paths(version)
+            versions_ready[version] = (shutil.which(external_python(version)) is not None
+                                       and weights.is_file() and (folder / entry).is_file())
+        return {'status': 'ok', 'model_files_ready': original_ready, 'tracking_versions_ready': versions_ready,
                 'showroom_url': os.environ.get('MTMC_SHOWROOM_URL'),
                 'max_upload_bytes': upload_limit, 'max_concurrent_jobs': 1,
                 'active_job_id': active['id'] if active else None,
