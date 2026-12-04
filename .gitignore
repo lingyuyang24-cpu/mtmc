@@ -35,8 +35,12 @@ dist/
 *.safetensors
 model_data/models/
 external/transreid/weights/
-/external/trackers/GMT_repro/weights/
-/external/trackers/CrossMOT_repro/CrossMOT/models/
+/external/trackers/GMT_repro/weights/*
+!/external/trackers/GMT_repro/weights/README.md
+/external/trackers/CrossMOT_repro/CrossMOT/models/*
+!/external/trackers/CrossMOT_repro/CrossMOT/models/model_last/
+/external/trackers/CrossMOT_repro/CrossMOT/models/model_last/*
+!/external/trackers/CrossMOT_repro/CrossMOT/models/model_last/README.md
 /external/trackers/CrossMOT_repro/CrossMOT/exp/
 
 # 视频、上传内容、追踪结果及日志保留在本机

@@ -89,7 +89,7 @@ python -c "from ultralytics import YOLO; YOLO('yolo11l.pt')"
 | CrossMOT 原版（MVTracker） | `external/trackers/CrossMOT_repro/CrossMOT/models/model_last/model_last.pth` |
 | 新版 GMT | `external/trackers/GMT_repro/weights/GMT_DIVO.pth` |
 
-缺少目录时先创建目录。权重留在本地，由 Git 忽略。CrossMOT 和 GMT 需要可用的 NVIDIA CUDA 环境；已有 CUDA 版 PyTorch 与 torchvision 可继续使用。如果点击开始追踪时提示缺少 Python 库，在同一个环境中补装后重试：
+拉取更新后，这两个目录中各有一个 README。把对应的权重文件放在同一目录下，保留原文件名。权重留在本地，由 Git 忽略。CrossMOT 和 GMT 需要可用的 NVIDIA CUDA 环境；已有 CUDA 版 PyTorch 与 torchvision 可继续使用。如果点击开始追踪时提示缺少 Python 库，在同一个环境中补装后重试：
 
 ```bash
 python -m pip install -r requirements-trackers.txt
