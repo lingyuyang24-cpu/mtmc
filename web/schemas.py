@@ -60,7 +60,7 @@ class TrackingOptions(BaseModel):
     same_camera_conflict_continuity: float = Field(default=5.0, ge=0, le=300)
 
     min_reid_frames: int = Field(default=10, ge=1, le=64)
-    offline_identity_mode: Literal['streaming', 'posthoc'] = 'streaming'
+    offline_identity_mode: Literal['streaming', 'posthoc'] = 'posthoc'
     offline_workers: int = Field(default=2, ge=1, le=4, strict=True)
     offline_output_size: Literal['720p', '1080p', '1440p', 'source'] = '1080p'
     offline_gallery_size: int = Field(default=32, ge=1, le=256)
@@ -108,10 +108,18 @@ class OnlineRequest(BaseModel):
     options: TrackingOptions = Field(default_factory=TrackingOptions)
 
 
+class OfflineTrackingOptions(TrackingOptions):
+    @model_validator(mode='after')
+    def validate_related_thresholds(self):
+        if self.offline_identity_mode == 'posthoc':
+            return self
+        return super().validate_related_thresholds()
+
+
 class OfflineRequest(BaseModel):
     model_config = ConfigDict(extra='forbid')
     upload_ids: list[str] = Field(min_length=1)
-    options: TrackingOptions = Field(default_factory=TrackingOptions)
+    options: OfflineTrackingOptions = Field(default_factory=OfflineTrackingOptions)
 
     @field_validator('upload_ids')
     @classmethod

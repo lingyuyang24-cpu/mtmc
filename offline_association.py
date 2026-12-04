@@ -5,6 +5,7 @@ own timeline; overlapping spans in different cameras are intentionally allowed.
 """
 
 from dataclasses import dataclass, field
+import heapq
 
 import numpy as np
 
@@ -83,6 +84,8 @@ weights transfer to their nearest retained representative, including on merge.
         self._bound()
 
     def _bound(self):
+        self._unit_features = None
+        self._weighted_mean = None
         if len(self.features) <= self.limit:
             return
         selected = [int(np.argmax(self.weights))]
@@ -109,7 +112,18 @@ weights transfer to their nearest retained representative, including on merge.
             raise ValueError('Unknown gallery matching strategy: {}'.format(strategy))
         if not len(self.features) or not len(other.features):
             return float('inf')
-        distances = feature_distance(self.features, other.features, self.metric)
+        for gallery in (self, other):
+            if gallery._unit_features is None:
+                gallery._unit_features = gallery.features / np.linalg.norm(
+                    gallery.features, axis=1, keepdims=True)
+                gallery._weighted_mean = np.average(
+                    gallery._unit_features, axis=0, weights=gallery.weights)
+        if strategy == 'pairwise' and self.metric == 'cosine':
+            # The weighted mean of all pairwise dot products factorizes exactly.
+            return float(np.clip(1 - self._weighted_mean @ other._weighted_mean, 0, 2))
+        distances = np.clip(1 - self._unit_features @ other._unit_features.T, 0, 2)
+        if self.metric == 'euclidean':
+            distances = np.sqrt(2 * distances)
         if strategy == 'bidirectional':
             # Every retained view needs support in the other tracklet. An
             # isolated lucky sample pair cannot dominate both directions.
@@ -140,20 +154,21 @@ class FusionGroup:
 
     def conflicts(self, tracklet):
         return any(
-            member.key[0] == tracklet.key[0]
-            and max(member.start, tracklet.start) <= min(member.end, tracklet.end)
+            member.key[0] == tracklet.key[0] and max(member.start, tracklet.start) <= min(member.end, tracklet.end)
             for member in self.members
         )
+
+    def overlaps(self, other):
+        return any(self.conflicts(member) for member in other.members)
 
 
 def fuse_tracklets(tracklets, threshold=0.2, margin=0.05, min_frames=10,
                    gallery_size=32, metric='cosine', match_strategy='pairwise', decision_log=None):
     """Return tuple-key -> global ID and groups, retaining every input tracklet.
 
-Short/invalid tracklets keep their numeric output ID and cannot become merge
-targets. A candidate must be compatible with every complete member span, and
-beat the second-best compatible group by at least ``margin``. Global IDs are
-the stable numeric output IDs of group founders, so ties/order are reproducible.
+Merge the strongest compatible gallery pair first. For each endpoint, reject
+close rivals that could not coexist in the proposed identity. Short/invalid
+tracks keep their own ID. A merged group uses its smallest numeric output ID.
 """
     if not np.isfinite(threshold) or threshold < 0 or not np.isfinite(margin) or margin < 0:
         raise ValueError('ReID threshold and margin must be finite and nonnegative.')
@@ -163,36 +178,105 @@ the stable numeric output IDs of group founders, so ties/order are reproducible.
         raise ValueError('Unknown distance metric: {}'.format(metric))
     if match_strategy not in ('pairwise', 'bidirectional'):
         raise ValueError('Unknown gallery matching strategy: {}'.format(match_strategy))
-    mapping, groups = {}, {}
-    output_ids = set()
-    for tracklet in sorted(tracklets, key=lambda item: (item.output_id, item.key)):
-        if tracklet.key in mapping or tracklet.output_id in output_ids:
+    tracks = sorted(tracklets, key=lambda item: item.key)
+    active, samples, output_ids = {}, {}, set()
+    for i, tracklet in enumerate(tracks):
+        if tracklet.key in samples or tracklet.output_id in output_ids:
             raise ValueError('Tracklet keys and numeric output IDs must be unique.')
         if tracklet.end < tracklet.start:
             raise ValueError('Tracklet end precedes its start.')
         output_ids.add(tracklet.output_id)
         gallery = RepresentativeGallery(tracklet.features, tracklet.qualities, gallery_size, metric)
-        eligible = gallery.sample_count >= min_frames
-        candidates = []
-        if eligible:
-            for global_id, group in groups.items():
-                if group.eligible and not group.conflicts(tracklet):
-                    candidates.append((gallery.distance(group.gallery, match_strategy), global_id))
-        candidates.sort()
-        if (candidates and candidates[0][0] < threshold
-                and (len(candidates) == 1 or candidates[1][0] - candidates[0][0] >= margin)):
-            global_id = candidates[0][1]
-            groups[global_id].gallery.merge(gallery)
-            groups[global_id].members.append(tracklet)
-        else:
-            global_id = tracklet.output_id
-            groups[global_id] = FusionGroup(gallery, eligible, [tracklet])
-        mapping[tracklet.key] = global_id
-        if decision_log is not None:
-            decision_log({'camera_id': tracklet.key[0], 'local_id': tracklet.key[1],
-                'global_id': global_id, 'action': 'match' if global_id != tracklet.output_id else 'new',
-                'strategy': match_strategy, 'threshold': threshold, 'margin': margin,
-                'samples': gallery.sample_count,
-                'candidates': [{'global_id': gid, 'distance': float(distance)}
-                               for distance, gid in candidates[:3]]})
+        active[i] = FusionGroup(gallery, gallery.sample_count >= min_frames, [tracklet])
+        samples[tracklet.key] = gallery.sample_count
+
+    # Only pairs close enough to merge or to veto a rival need to be retained.
+    neighbors = {i: {} for i in active}
+    edges = []
+
+    def compare(a, b):
+        left, right = active[a], active[b]
+        if left.overlaps(right):
+            return
+        distance = left.gallery.distance(right.gallery, match_strategy)
+        if distance < threshold + margin:
+            neighbors[a][b] = neighbors[b][a] = distance
+            if distance < threshold:
+                heapq.heappush(edges, (distance, min(a, b), max(a, b)))
+
+    def ambiguous(a, b, distance):
+        if margin == 0:
+            return False
+        combined = None
+        for source, target in ((a, b), (b, a)):
+            for rival, score in neighbors[source].items():
+                if rival == target or score >= distance + margin:
+                    continue
+                if active[rival].overlaps(active[target]):
+                    return True
+                if neighbors[target].get(rival, float('inf')) < threshold:
+                    continue
+                # Two viewpoints can both support an intermediate pose. Only
+                # treat them as rivals if the merged gallery cannot explain both.
+                if combined is None:
+                    left = active[a].gallery
+                    combined = RepresentativeGallery(left.features, left.weights, gallery_size, metric)
+                    combined.merge(active[b].gallery)
+                if combined.distance(active[rival].gallery, match_strategy) >= threshold:
+                    return True
+        return False
+
+    eligible = [i for i in active if active[i].eligible]
+    for pos, i in enumerate(eligible):
+        for j in eligible[:pos]:
+            compare(j, i)
+    evidence = {}
+    if decision_log is not None:
+        for i, row in neighbors.items():
+            evidence[tracks[i].key] = [
+                {'global_id': tracks[j].output_id, 'distance': score}
+                for j, score in heapq.nsmallest(3, row.items(), key=lambda item: item[1])]
+    next_group = len(tracks)
+    while edges:
+        before = len(active)
+        deferred = []
+        while edges:
+            distance, a, b = heapq.heappop(edges)
+            if a not in active or b not in active:
+                continue
+            if ambiguous(a, b, distance):
+                deferred.append((distance, a, b))
+                continue
+            left, right = active.pop(a), active.pop(b)
+            for old in (a, b):
+                for other in neighbors.pop(old):
+                    if other in active:
+                        neighbors[other].pop(old)
+            left.gallery.merge(right.gallery)
+            left.members.extend(right.members)
+            neighbors[next_group] = {}
+            active[next_group] = left
+            for other in active:
+                if other != next_group and active[other].eligible:
+                    compare(other, next_group)
+            next_group += 1
+        if len(active) == before:
+            break
+        # A rival may itself have joined a different, incompatible group.
+        edges = [edge for edge in deferred if edge[1] in active and edge[2] in active]
+        heapq.heapify(edges)
+
+    mapping, groups = {}, {}
+    for group in active.values():
+        gid = min(t.output_id for t in group.members)
+        groups[gid] = group
+        for t in group.members:
+            mapping[t.key] = gid
+    if decision_log is not None:
+        for t in tracks:
+            gid = mapping[t.key]
+            decision_log({'camera_id': t.key[0], 'local_id': t.key[1], 'global_id': gid,
+                          'action': 'match' if t.output_id != gid else 'new',
+                          'strategy': match_strategy, 'threshold': threshold, 'margin': margin,
+                          'samples': samples[t.key], 'candidates': evidence[t.key]})
     return mapping, groups

@@ -191,11 +191,12 @@ def publish_offline(spec, reporter, paths, metadata, counts, observations, minim
                 finally:
                     reader.release()
                     if writer is not None:
-                        writer.close(verify=completed)
+                        writer.close(verify=completed, end_time=reader.end_time if completed else None)
                 reporter.state['cameras'][view]['status'] = 'completed'
 
-        composite_frames = create_composite_video(video_paths, composite_path, reporter.check, profile)
-        if composite_frames != max(counts):
+        composite_rate = max(camera['fps'] for camera in metadata)
+        composite_frames = create_composite_video(video_paths, composite_path, reporter.check, profile, composite_rate)
+        if not max(counts) <= composite_frames <= sum(counts):
             raise RuntimeError('合成视频帧数与各路结果不一致。')
         tile_width, tile_height = COMPOSITE_TILE_SIZES[profile]
         cameras = []
@@ -212,7 +213,7 @@ def publish_offline(spec, reporter, paths, metadata, counts, observations, minim
             'frame_index_base': 0, 'bbox_coordinate_space': 'source', 'output_profile': profile,
             'tracking_version': spec['options']['tracking_version'], 'cameras': cameras,
             'tracks': list(registry.values()),
-            'composite': {'name': 'tracking.mp4', 'fps': 25, 'tile_width': tile_width,
+            'composite': {'name': 'tracking.mp4', 'fps': composite_rate, 'timing_mode': 'media_time', 'tile_width': tile_width,
                           'tile_height': tile_height, 'frames': composite_frames},
         })
         if minimum and observations and not identities:

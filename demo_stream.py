@@ -19,7 +19,7 @@ from deep_sort import preprocessing
 from deep_sort.detection import Detection
 from deep_sort.tracker import Tracker
 from reid_backends import create_reid_encoder
-from global_identity import GlobalIDManager
+from global_identity import GlobalIDManager, normalize_feature
 
 
 def str2bool(value):
@@ -76,10 +76,10 @@ def configure_ffmpeg_low_latency(args):
 
 
 def reid_feature_quality_details(frame, bbox, confidence, args, track_hits,
-                                 other_boxes=(), visibility_ratio=1.0):
+                                 other_boxes=(), visibility_ratio=1.0, *, check_track_age=True):
     if confidence is None or float(confidence) < args.global_feature_min_confidence:
         return 0.0, 'low_confidence'
-    if int(track_hits) < args.global_feature_min_track_hits:
+    if check_track_age and int(track_hits) < args.global_feature_min_track_hits:
         return 0.0, 'young_track'
 
     frame_h, frame_w = frame.shape[:2]
@@ -377,6 +377,9 @@ class CameraTracker(object):
         self.args = args
         self.last_timestamp = None
         self.frame_intervals = deque(maxlen=15)
+        self._early_features = {}
+        first_window = max(args.global_min_features, args.global_feature_aggregate_frames)
+        self._early_feature_limit = max(0, min(args.global_track_feature_size, first_window) - 1)
         metric = nn_matching.NearestNeighborDistanceMetric(
             'cosine',
             args.deep_sort_max_cosine_distance,
@@ -388,6 +391,27 @@ class CameraTracker(object):
             n_init=args.tracker_n_init,
             new_track_min_confidence=args.tracker_new_track_min_confidence
         )
+
+    def _initial_features(self, track, quality, young, history):
+        """Keep clean crops locally until the first mature observation verifies their appearance."""
+        if not self._early_feature_limit or (not young and not history):
+            return ()
+        sample = None
+        if quality > 0 and quality >= self.args.global_anchor_min_confidence:
+            sample = normalize_feature(track.last_feature)
+        if young:
+            if sample is not None:
+                if history is None:
+                    history = deque(maxlen=self._early_feature_limit)
+                history.append((sample, quality))
+            if history:
+                self._early_features[track.track_id] = history
+            return ()
+        if sample is None:
+            return ()
+        # The tentative tracker uses IoU and can switch people in a crowd.
+        return [(prior, weight) for prior, weight in history if prior.shape == sample.shape and
+                1.0 - float(np.dot(prior, sample)) <= self.args.deep_sort_max_cosine_distance]
 
     def process(self, frame, timestamp=None):
         if timestamp is not None and np.isfinite(timestamp):
@@ -418,13 +442,14 @@ class CameraTracker(object):
         ]
 
         self.tracker.predict()
-        self.tracker.update(detections)
+        self.tracker.update(detections, timestamp, self.args.tracker_max_age_seconds)
 
         tracks = []
+        # Only a continuously observed young track carries samples into the next frame.
+        previous_early, self._early_features = self._early_features, {}
         frame_h, frame_w = frame.shape[:2]
-        for track in self.tracker.tracks:
-            if not track.is_confirmed() or track.time_since_update > 0:
-                continue
+        observed = [track for track in self.tracker.tracks if track.time_since_update == 0]
+        for track in observed:
             bbox = track.last_detection_bbox
             x1 = max(0, int(bbox[0]))
             y1 = max(0, int(bbox[1]))
@@ -434,26 +459,35 @@ class CameraTracker(object):
                 continue
             feature = getattr(track, 'last_feature', None)
             confidence = getattr(track, 'last_confidence', None)
-            feature_bbox = track.last_detection_bbox
             # Judge the detection crop that produced the feature, not the display box.
-            other_boxes = [other.last_detection_bbox for other in self.tracker.tracks
-                           if other is not track and other.time_since_update == 0]
+            other_boxes = (other.last_detection_bbox for other in observed if other is not track)
             quality, quality_reason = reid_feature_quality_details(
                 frame,
-                feature_bbox,
+                bbox,
                 confidence,
                 self.args,
                 track.hits,
                 other_boxes,
-                getattr(track, 'last_visibility_ratio', 1.0)
+                getattr(track, 'last_visibility_ratio', 1.0),
+                check_track_age=False,
             ) if feature is not None else (0.0, 'invalid_embedding')
-            tracks.append({
+            confirmed = track.is_confirmed()
+            young = not confirmed or track.hits < self.args.global_feature_min_track_hits
+            initial = self._initial_features(track, quality, young, previous_early.get(track.track_id))
+            if not confirmed:
+                continue
+            if young and quality > 0:
+                quality, quality_reason = 0.0, 'young_track'
+            row = {
                 'local_id': track.track_id,
                 'bbox': (x1, y1, x2, y2),
                 'feature': feature,
                 'feature_quality': quality,
                 'feature_quality_reason': quality_reason,
-            })
+            }
+            if initial:
+                row['initial_features'] = initial
+            tracks.append(row)
         return suppress_duplicate_tracks(
             tracks,
             self.args.track_duplicate_containment,

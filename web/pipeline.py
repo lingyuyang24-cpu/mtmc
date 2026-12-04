@@ -1,8 +1,10 @@
 """复用项目检测、Deep SORT 与身份融合逻辑的 Web 推理流程。"""
 from collections import Counter, deque
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import random
+import threading
 import time
 
 import cv2
@@ -22,7 +24,7 @@ from deep_sort import nn_matching
 from deep_sort.tracker import Tracker
 from global_identity import GlobalIDManager
 from offline_association import Tracklet, fuse_tracklets
-from web.media import VideoReader, MP4Writer, LivePublisher
+from web.media import VideoReader, MP4Writer, LivePublisher, aligned_frames
 
 
 OUTPUT_LIMITS = {
@@ -194,6 +196,8 @@ def probe_video(path):
         fps = float(cap.rate)
         return {'fps': fps if np.isfinite(fps) and 0 < fps <= 240 else 25.,
                 'frames': max(0, int(cap.stream.frames)),
+                'duration': float(cap.stream.duration * cap.stream.time_base)
+                            if cap.stream.duration is not None else None,
                 'width': frame.shape[1], 'height': frame.shape[0]}
     except Exception as exc:
         raise ValueError('视频无法解码或不含有效画面。') from exc
@@ -202,37 +206,41 @@ def probe_video(path):
             cap.release()
 
 
-def create_composite_video(sources, destination, check, output_profile='1080p'):
-    """Create a tiled overview at the clarity selected for this task."""
-    readers = [VideoReader(path) for path in sources]
-    latest = [None] * len(readers)
+def create_composite_video(sources, destination, check, output_profile='1080p', fps=None):
+    """Emit the latest view from every camera at each distinct presentation time."""
+    readers = []
+    latest = [None] * len(sources)
     writer, written = None, 0
     try:
-        while True:
+        for path in sources:
+            readers.append(VideoReader(path))
+        rate = fps or max(float(reader.rate) for reader in readers)
+        for timestamp, batch in aligned_frames(reader.frames() for reader in readers):
             check()
-            progressed = False
-            for camera_id, reader in enumerate(readers):
-                ok, frame = reader.read()
-                if ok:
-                    latest[camera_id] = frame
-                    progressed = True
-            if not progressed:
-                break
+            for camera_id, _, frame, _ in batch:
+                latest[camera_id] = frame
             tile_width, tile_height = COMPOSITE_TILE_SIZES[output_profile]
             canvas = compose_grid(
                 latest, tile_width=tile_width, tile_height=tile_height)
             if writer is None:
-                writer = MP4Writer(destination, 25., canvas.shape)
-            writer.write(canvas, written / 25.)
+                writer = MP4Writer(destination, rate, canvas.shape)
+            writer.write(canvas, timestamp)
             written += 1
     finally:
         for reader in readers:
             reader.release()
         if writer is not None:
-            writer.close(verify=written > 0)
+            writer.close(verify=written > 0, end_time=max(r.end_time for r in readers))
     if written == 0:
         raise RuntimeError('无法生成多摄像头合成视频。')
     return written
+
+
+def _offline_workers(options, source_count):
+    requested = options.get('offline_workers', 2)
+    if isinstance(requested, bool) or not isinstance(requested, int) or not 1 <= requested <= 4:
+        raise ValueError('离线并行路数必须为 1–4 的整数。')
+    return min(requested, source_count)
 
 
 def run_offline_streaming(spec, detector, encoder, reporter, *, model_factory=None):
@@ -247,11 +255,12 @@ def run_offline_streaming(spec, detector, encoder, reporter, *, model_factory=No
     if not sources:
         raise ValueError('请至少提供一个离线视频。')
     reporter.check()
-    if detector is None or encoder is None:
-        if model_factory is None:
-            raise ValueError('离线直接 GID 模式需要可用的检测与 ReID 模型。')
-        detector, encoder = model_factory()
-        reporter.check()
+    if detector is not None and encoder is not None:
+        # An explicitly supplied pair belongs to the caller's thread.
+        model_factory = None
+    workers = _offline_workers(options, len(sources)) if model_factory else 1
+    if model_factory is None and (detector is None or encoder is None):
+        raise ValueError('离线直接 GID 模式需要可用的检测与 ReID 模型。')
 
     metadata = []
     for camera_id, source in enumerate(sources):
@@ -261,7 +270,18 @@ def run_offline_streaming(spec, detector, encoder, reporter, *, model_factory=No
             raise ValueError(f'摄像头 {camera_id + 1}：{exc}') from None
     total = sum(item['frames'] for item in metadata)
     args = build_stream_args(sources, options)
-    trackers = [CameraTracker(i, detector, encoder, args) for i in range(len(sources))]
+    trackers = [None] * len(sources)
+    local_models, init_lock = threading.local(), threading.Lock()
+
+    def infer(view, frame, timestamp):
+        if trackers[view] is None:
+            if not hasattr(local_models, 'pair'):
+                with init_lock:
+                    reporter.check()
+                    local_models.pair = model_factory() if model_factory else (detector, encoder)
+            trackers[view] = CameraTracker(view, *local_models.pair, args)
+        reporter.check()
+        return trackers[view].process(frame, timestamp)
     artifacts = directory / 'artifacts'
     temp_decisions = directory / 'global-decisions-final.tmp'
     decision_handle = temp_decisions.open('w', encoding='utf-8')
@@ -270,19 +290,18 @@ def run_offline_streaming(spec, detector, encoder, reporter, *, model_factory=No
         decision_handle.write(json.dumps(event, ensure_ascii=False) + '\n')
 
     global_ids = build_global_id_manager(args, record_decision)
-    from concurrent.futures import ThreadPoolExecutor
-
     readers, mp4_writers = [], [None] * len(sources)
+    inference_lanes = [ThreadPoolExecutor(max_workers=1, thread_name_prefix=f'mtmc-infer-{i}')
+                       for i in range(workers)] if workers > 1 else []
     # One dedicated lane per camera keeps each PyAV writer thread-owned while
     # allowing the cameras in a batch to encode concurrently.
     encode_lanes = [ThreadPoolExecutor(max_workers=1, thread_name_prefix=f'mtmc-encode-{i}')
                     for i in range(min(4, len(sources) + 1))]
     writer_lanes = [encode_lanes[i % len(encode_lanes)] for i in range(len(sources))]
     composite_lane = encode_lanes[len(sources) % len(encode_lanes)]
-    counts, last_seq = [0] * len(sources), [-1] * len(sources)
-    output_origins = [None] * len(sources)
+    counts = [0] * len(sources)
+    end_times = [0.] * len(sources)
     processed, complete, failed = 0, False, False
-    association_now = time.time()
     registry = {}
     temp_mp4s = [directory / f'camera-{i}-partial.mp4' for i in range(len(sources))]
     temp_composite = directory / 'tracking-partial.mp4'
@@ -291,12 +310,27 @@ def run_offline_streaming(spec, detector, encoder, reporter, *, model_factory=No
     temp_log = directory / 'tracks-final.tmp'
     output_profile = options.get('offline_output_size', '1080p')
     composite_tile_width, composite_tile_height = COMPOSITE_TILE_SIZES[output_profile]
+    composite_rate = max(item['fps'] for item in metadata)
 
     reporter.emit(
-        force=True, total_frames=total or None, offline_workers=1,
-        message='正在使用媒体时间轴与 GlobalIDManager 追踪，并行生成 MP4。')
+        force=True, total_frames=total or None, offline_workers=workers,
+        message=f'正在以最多 {workers} 路并行推理，按媒体时间匹配跨镜身份。')
     try:
         clock_origin = time.time()
+
+        def frames(view, reader):
+            first_time = None
+            while True:
+                ok, frame, timestamp, seq = reader.read(wait=True)
+                if not ok:
+                    return
+                if first_time is None:
+                    first_time = timestamp
+                pts = timestamp - first_time
+                future = (inference_lanes[view % workers].submit(infer, view, frame, clock_origin + pts)
+                          if inference_lanes else None)
+                yield pts, frame, seq, future
+
         readers = [LatestFrameReader(
             source, camera_id, loop_file=False,
             stream_mode=args.stream_mode, queue_size=args.stream_queue_size,
@@ -310,23 +344,14 @@ def run_offline_streaming(spec, detector, encoder, reporter, *, model_factory=No
         for camera in reporter.state['cameras']:
             camera['status'] = 'running'
         with temp_log.open('w', encoding='utf-8') as log:
-            while True:
+            streams = (frames(view, reader) for view, reader in enumerate(readers))
+            pending_encodes = []
+            for media_time, batch in aligned_frames(streams):
                 reporter.check()
-                now = time.time()
-                progressed, any_alive = False, False
                 rendered = []
-                for camera_id, (reader, tracker) in enumerate(zip(readers, trackers)):
-                    ok, frame, timestamp, seq = reader.read(wait=True)
-                    stats = reader.stats()
-                    if not reader.stopped or stats['inference_queue']:
-                        any_alive = True
-                    if not ok or seq == last_seq[camera_id]:
-                        continue
-                    last_seq[camera_id] = seq
-                    progressed = True
-                    frame_time = timestamp or now
-                    association_now = max(association_now, frame_time)
-                    tracks = tracker.process(frame, frame_time)
+                for camera_id, pts, frame, seq, future in batch:
+                    frame_time = clock_origin + pts
+                    tracks = future.result() if future is not None else infer(camera_id, frame, frame_time)
                     assignments = global_ids.update_camera(camera_id, tracks, frame_time)
                     for track in tracks:
                         local_id = int(track['local_id'])
@@ -336,13 +361,14 @@ def run_offline_streaming(spec, detector, encoder, reporter, *, model_factory=No
                             'start': seq, 'end': seq,
                             'samples': 0, 'global_ids': set()})
                         state['end'] = seq
+                        state['global_id'] = global_id
                         if track['feature_quality'] > 0:
                             state['samples'] += 1
                         if global_id is not None:
                             state['global_ids'].add(int(global_id))
                         log.write(json.dumps({
                             'camera_id': camera_id, 'frame': seq,
-                            'timestamp': timestamp, 'local_id': local_id,
+                            'timestamp': frame_time, 'local_id': local_id,
                             'global_id': global_id, 'bbox': track['bbox'],
                             'feature_quality': track['feature_quality'],
                             'feature_quality_reason': track['feature_quality_reason']}) + '\n')
@@ -350,49 +376,41 @@ def run_offline_streaming(spec, detector, encoder, reporter, *, model_factory=No
                             frame, track['bbox'], global_id, local_id=local_id,
                             show_local_id=False, show_pending=args.show_pending,
                             text_scale_factor=args.gid_text_scale)
-                    rendered.append((camera_id, frame, len(tracks), frame_time))
+                    rendered.append((camera_id, frame, len(tracks), pts))
                     last_rendered[camera_id] = frame
                     counts[camera_id] += 1
                     processed += 1
 
-                # demo_stream updates every camera before cleanup and rendering.
-                # Keep slow JPEG/video encoding out of the inter-camera matching
-                # order so Web presentation cannot change a GID decision.
-                global_ids.cleanup(association_now)
+                global_ids.cleanup(clock_origin + media_time)
+                # Encode the previous batch while inferring this one. Limit the
+                # backlog to a single batch and propagate failures before enqueueing more.
+                for future in pending_encodes:
+                    future.result()
                 pending_encodes = []
-                for camera_id, frame, track_count, frame_time in rendered:
+                for camera_id, frame, track_count, pts in rendered:
                     output_frame = fit_output_frame(frame, output_profile)
                     if mp4_writers[camera_id] is None:
                         mp4_writers[camera_id] = writer_lanes[camera_id].submit(
                             MP4Writer, temp_mp4s[camera_id], metadata[camera_id]['fps'],
                             output_frame.shape).result()
-                    if output_origins[camera_id] is None:
-                        output_origins[camera_id] = frame_time
-                    output_timestamp = max(0., frame_time - output_origins[camera_id])
+                    end_times[camera_id] = metadata[camera_id].get('duration') or pts + 1 / metadata[camera_id]['fps']
                     pending_encodes.append(writer_lanes[camera_id].submit(
-                        mp4_writers[camera_id].write, output_frame, output_timestamp))
+                        mp4_writers[camera_id].write, output_frame, pts))
                     reporter.preview(camera_id, output_frame, counts[camera_id], track_count)
-                if progressed:
-                    canvas = compose_grid(
-                        last_rendered, tile_width=composite_tile_width,
-                        tile_height=composite_tile_height)
-                    if composite_writer is None:
-                        composite_writer = composite_lane.submit(
-                            MP4Writer, temp_composite, 25., canvas.shape).result()
-                    pending_encodes.append(composite_lane.submit(
-                        composite_writer.write, canvas, composite_count / 25.))
-                    composite_count += 1
-                for future in pending_encodes:
-                    future.result()
+                canvas = compose_grid(
+                    last_rendered, tile_width=composite_tile_width, tile_height=composite_tile_height)
+                if composite_writer is None:
+                    composite_writer = composite_lane.submit(
+                        MP4Writer, temp_composite, composite_rate, canvas.shape).result()
+                pending_encodes.append(composite_lane.submit(composite_writer.write, canvas, media_time))
+                composite_count += 1
                 reporter.emit(
                     processed_frames=processed,
                     identity_count=len(global_ids.global_tracks),
                     progress=min(99., 99 * processed / total) if total else None,
                     message='正在追踪并生成压缩 MP4；无需结束后二次转码。')
-                if not progressed:
-                    if not any_alive:
-                        break
-                    time.sleep(.005)
+            for future in pending_encodes:
+                future.result()
             for camera_id, (declared, actual) in enumerate(
                     zip((item['frames'] for item in metadata), counts)):
                 if actual == 0:
@@ -409,12 +427,15 @@ def run_offline_streaming(spec, detector, encoder, reporter, *, model_factory=No
         decision_handle.close()
         for reader in readers:
             reader.stop()
+        for lane in inference_lanes:
+            lane.shutdown(wait=True, cancel_futures=True)
         closes = []
-        for lane, writer in zip(writer_lanes, mp4_writers):
+        for lane, writer, end_time in zip(writer_lanes, mp4_writers, end_times):
             if writer is not None:
-                closes.append(lane.submit(writer.close, verify=complete))
+                closes.append(lane.submit(writer.close, verify=complete, end_time=end_time if complete else None))
         if composite_writer is not None:
-            closes.append(composite_lane.submit(composite_writer.close, verify=complete))
+            closes.append(composite_lane.submit(composite_writer.close, verify=complete,
+                                                end_time=max(end_times) if complete else None))
         close_error = None
         for future in closes:
             try:
@@ -444,7 +465,7 @@ def run_offline_streaming(spec, detector, encoder, reporter, *, model_factory=No
         'stream_queue_size': args.stream_queue_size,
         'output_profile': output_profile,
         'bbox_coordinate_space': 'source',
-        'composite': {'name': 'tracking.mp4', 'fps': 25,
+        'composite': {'name': 'tracking.mp4', 'fps': composite_rate, 'timing_mode': 'media_time',
                       'tile_width': composite_tile_width,
                       'tile_height': composite_tile_height,
                       'frames': composite_count},
@@ -456,7 +477,7 @@ def run_offline_streaming(spec, detector, encoder, reporter, *, model_factory=No
         'tracks': []}
     for key, state in sorted(registry.items()):
         local_state = global_ids.local_tracks.get(key)
-        final_gid = local_state.global_id if local_state is not None else None
+        final_gid = local_state.global_id if local_state is not None else state['global_id']
         mapping_data['tracks'].append({
             'camera_id': key[0], 'local_id': key[1], 'global_id': final_gid,
             'start_frame': state['start'], 'end_frame': state['end'],
@@ -476,17 +497,13 @@ def run_offline_posthoc(spec, detector, encoder, reporter, *, model_factory=None
     model_factory 在各工作线程中创建独立模型，线程处理后续文件时复用。
     直接传 detector/encoder 仅供单路兼容调用，绝不跨线程共享实例。
     """
-    from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-    import threading
+    from concurrent.futures import FIRST_COMPLETED, wait
     from web.worker import Cancelled
 
     sources, options = spec['sources'], spec['options']
     quality_args = build_stream_args(sources, options)
     directory = Path(spec['directory'])
-    requested = options.get('offline_workers', 2)
-    if isinstance(requested, bool) or not isinstance(requested, int) or not 1 <= requested <= 4:
-        raise ValueError('离线并行路数必须为 1–4 的整数。')
-    workers = min(requested, len(sources))
+    workers = _offline_workers(options, len(sources))
     if not workers:
         raise ValueError('请至少提供一个离线视频。')
     reporter.check()
@@ -584,7 +601,7 @@ def run_offline_posthoc(spec, detector, encoder, reporter, *, model_factory=None
                         post_nms='nms', max_overlap=options['nms_max_overlap'])
                     check()
                     tracker.predict()
-                    tracker.update(detections)
+                    tracker.update(detections, cap.timestamp, options['tracker_max_age_seconds'])
                     observations = []
                     for track in tracker.tracks:
                         if track.time_since_update > 1:
@@ -665,13 +682,13 @@ def run_offline_posthoc(spec, detector, encoder, reporter, *, model_factory=None
     check()
     output_profile = options.get('offline_output_size', '1080p')
     composite_tile_width, composite_tile_height = COMPOSITE_TILE_SIZES[output_profile]
-    mapping_data = {'frame_index_base': 0, 'distance_metric': 'cosine',
+    mapping_data = {'identity_mode': 'posthoc', 'frame_index_base': 0, 'distance_metric': 'cosine',
                     'output_profile': output_profile,
                     'bbox_coordinate_space': 'source',
-                    'composite': {'name': 'tracking.mp4', 'fps': 25,
+                    'composite': {'name': 'tracking.mp4', 'fps': max(item['fps'] for item in metadata),
+                                  'timing_mode': 'media_time',
                                   'tile_width': composite_tile_width,
-                                  'tile_height': composite_tile_height,
-                                  'frames': max(counts)},
+                                  'tile_height': composite_tile_height},
                     'cameras': [{
                         'camera_id': i, 'source': name, **metadata[i], 'frames': counts[i],
                         'output_width': output_dimensions(metadata[i], output_profile)[0],
@@ -683,7 +700,6 @@ def run_offline_posthoc(spec, detector, encoder, reporter, *, model_factory=None
                                 'retained_samples': len(state['features'])}
                                for key, state in registry.items() if key in mapping]}
     artifacts = directory / 'artifacts'
-    (artifacts / 'id_mapping.json').write_text(json.dumps(mapping_data, ensure_ascii=False, indent=2), encoding='utf-8')
     reporter.emit(force=True, identity_count=len(groups),
                   message=f'身份融合完成，正在以最多 {workers} 路并行输出压缩 MP4…', progress=75)
     rendered = 0
@@ -729,7 +745,7 @@ def run_offline_posthoc(spec, detector, encoder, reporter, *, model_factory=None
         finally:
             cap.release()
             if mp4 is not None:
-                mp4.close(verify=complete)
+                mp4.close(verify=complete, end_time=cap.end_time if complete else None)
         check()
         temp_mp4.replace(artifacts / f'camera-{camera_id + 1}.mp4')
         update_camera(camera_id, status='completed')
@@ -738,11 +754,13 @@ def run_offline_posthoc(spec, detector, encoder, reporter, *, model_factory=None
     camera_logs = parallel(render_camera)
     composite_frames = create_composite_video(
         [artifacts / f'camera-{camera_id + 1}.mp4' for camera_id in range(len(sources))],
-        directory / 'tracking-partial.mp4', check, output_profile)
-    if composite_frames != max(counts):
+        directory / 'tracking-partial.mp4', check, output_profile, mapping_data['composite']['fps'])
+    if not max(counts) <= composite_frames <= sum(counts):
         raise RuntimeError(
             f'合成视频帧数不完整：{composite_frames}/{max(counts)}。')
     (directory / 'tracking-partial.mp4').replace(artifacts / 'tracking.mp4')
+    mapping_data['composite']['frames'] = composite_frames
+    (artifacts / 'id_mapping.json').write_text(json.dumps(mapping_data, ensure_ascii=False, indent=2), encoding='utf-8')
     # 各路独立写日志，再按摄像头/帧顺序流式拼接；不并发写同一个文件。
     with (directory / 'tracks-final.tmp').open('w', encoding='utf-8') as log:
         for path in camera_logs:
@@ -759,7 +777,7 @@ def run_offline_posthoc(spec, detector, encoder, reporter, *, model_factory=None
 
 def run_offline(spec, detector, encoder, reporter, *, model_factory=None):
     try:
-        if spec['options'].get('offline_identity_mode', 'streaming') == 'posthoc':
+        if spec['options'].get('offline_identity_mode', 'posthoc') == 'posthoc':
             return run_offline_posthoc(
                 spec, detector, encoder, reporter, model_factory=model_factory)
         return run_offline_streaming(
@@ -804,6 +822,7 @@ def run_online(spec, detector, encoder, reporter, *, engine=None):
     confirmation = OnlineIdentityConfirmation() if options.get('tracking_version') == 'gmt' else None
     published = PublishedIdentityNumbers() if confirmation is not None else None
     pending = {}
+    active_views = set(range(len(sources)))
     seen_identities = set()
     publishers = [LivePublisher(i, spec.get('live_queue')) for i in range(len(sources))]
     clock_origin = time.time()
@@ -836,30 +855,33 @@ def run_online(spec, detector, encoder, reporter, *, engine=None):
         return frame, timestamp, seq, capture_stats
 
     def process_frames():
-        if engine is None:
-            for view, reader in enumerate(readers):
-                reporter.check()
-                item = read_camera(view, reader)
-                if item is None:
-                    continue
-                frame, timestamp, *_ = item
-                tracks = trackers[view].process(frame, timestamp)
-                assignments = global_ids.update_camera(view, tracks, timestamp)
-                yield view, item, tracks, assignments
-            return
         for view, reader in enumerate(readers):
             reporter.check()
             if view not in pending:
                 item = read_camera(view, reader)
                 if item is not None:
                     pending[view] = item
+                    active_views.add(view)
         if not pending:
             return
         first = min(pending, key=lambda view: pending[view][1])
-        if len(pending) < len(readers) and time.monotonic() - last_seen[first] < .12:
+        missing = active_views.difference(pending)
+        if engine is not None and missing:
+            if time.monotonic() - last_seen[first] < .12:
+                return
+            active_views.difference_update(missing)
+        # Independent trackers consume the oldest available timestamp first.
+        # Joint models receive synchronized views in their 50 ms capture window.
+        cutoff = pending[first][1] + (.05 if engine is not None else 1e-6)
+        ready = {view: pending.pop(view) for view in sorted(pending, key=lambda i: (pending[i][1], i))
+                 if pending[view][1] <= cutoff}
+        if engine is None:
+            for view, item in ready.items():
+                frame, timestamp, *_ = item
+                tracks = trackers[view].process(frame, timestamp)
+                assignments = global_ids.update_camera(view, tracks, timestamp)
+                yield view, item, tracks, assignments
             return
-        cutoff = pending[first][1] + .05
-        ready = {view: pending.pop(view) for view in sorted(pending) if pending[view][1] <= cutoff}
         synchronized = [ready[view][0] if view in ready else None for view in range(len(readers))]
         results = engine.update(synchronized)
         confirmed = confirmation.update(results) if confirmation is not None else None

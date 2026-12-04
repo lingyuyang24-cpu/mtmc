@@ -58,7 +58,7 @@ class FusionTests(unittest.TestCase):
         self.assertNotEqual(mapping[(0, 1)], mapping[(0, 2)])
 
     def test_conflict_with_nonfounder_group_member_blocks_merge(self):
-        tracks = [track(0, 1, 1, 0, 5), track(1, 1, 2, 0, 20), track(1, 2, 3, 10, 30)]
+        tracks = [track(0, 1, 1, 0, 5), track(1, 1, 2, 0, 20), track(1, 2, 3, 10, 30, degrees=30)]
         mapping, groups = self.fuse(tracks)
         self.assertEqual(mapping[(0, 1)], mapping[(1, 1)])
         self.assertNotEqual(mapping[(1, 1)], mapping[(1, 2)])

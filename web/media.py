@@ -18,6 +18,8 @@ class VideoReader:
             self.first_time = None
             self.timestamp = 0.0
             self.count = 0
+            self.end_time = (float(self.stream.duration * self.stream.time_base)
+                             if self.stream.duration is not None else 0.)
         except BaseException:
             self.container.close()
             raise
@@ -32,11 +34,41 @@ class VideoReader:
         if self.first_time is None:
             self.first_time = source_time
         self.timestamp = float(source_time - self.first_time)
+        ticks = getattr(frame, 'duration', 0)
+        if ticks and frame.time_base:
+            self.end_time = max(self.end_time, self.timestamp + float(ticks * frame.time_base))
+        elif self.end_time <= self.timestamp:
+            self.end_time = self.timestamp + float(1 / self.rate)
         self.count += 1
         return True, frame.to_ndarray(format='bgr24')
 
     def release(self):
         self.container.close()
+
+    def frames(self):
+        while True:
+            ok, frame = self.read()
+            if not ok:
+                return
+            yield self.timestamp, frame, self.count
+
+
+def aligned_frames(streams):
+    """Merge ordered frame iterators, holding at most one lookahead per source."""
+    streams = list(streams)
+    pending = {i: item for i, stream in enumerate(streams)
+               if (item := next(stream, None)) is not None}
+    while pending:
+        first = min(item[0] for item in pending.values())
+        views = sorted((i for i in pending if pending[i][0] <= first + 1e-6),
+                       key=lambda i: (pending[i][0], i))
+        yield first, [(i, *pending[i]) for i in views]
+        for i in views:
+            item = next(streams[i], None)
+            if item is None:
+                del pending[i]
+            else:
+                pending[i] = item
 
 
 class MP4Writer:
@@ -48,6 +80,7 @@ class MP4Writer:
         self.count = 0
         self.closed = False
         self.last_pts = -1
+        self.last_packet = None
         self.time_base = Fraction(1, 90000)
         try:
             self.stream = self.container.add_stream('libx264', rate=Fraction(str(fps)).limit_denominator(1001000))
@@ -74,17 +107,27 @@ class MP4Writer:
         frame.pts = max(self.last_pts + 1, round(timestamp / self.time_base))
         frame.time_base = self.time_base
         self.last_pts = frame.pts
-        for packet in self.stream.encode(frame):
-            self.container.mux(packet)
+        self._mux(self.stream.encode(frame))
         self.count += 1
 
-    def close(self, verify=True):
+    def _mux(self, packets):
+        for packet in packets:
+            if self.last_packet is not None:
+                self.container.mux(self.last_packet)
+            self.last_packet = packet
+
+    def close(self, verify=True, end_time=None):
         if self.closed:
             return
         self.closed = True
         try:
-            for packet in self.stream.encode():
+            self._mux(self.stream.encode())
+            packet = self.last_packet
+            if packet is not None:
+                if end_time is not None:
+                    packet.duration = max(1, round(end_time / packet.time_base) - packet.pts)
                 self.container.mux(packet)
+                self.last_packet = None
         finally:
             self.container.close()
         if verify:

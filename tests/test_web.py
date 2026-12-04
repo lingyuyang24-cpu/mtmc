@@ -96,7 +96,7 @@ class ParameterTests(unittest.TestCase):
         self.assertEqual(options.same_camera_short_reconnect_distance, .5)
         self.assertEqual(options.same_camera_short_reconnect_reid_threshold, .65)
         self.assertEqual(options.same_camera_reconnect_confirm_threshold, .38)
-        self.assertEqual(options.offline_identity_mode, 'streaming')
+        self.assertEqual(options.offline_identity_mode, 'posthoc')
         self.assertEqual(options.offline_output_size, '1080p')
 
     def test_all_online_parameters_reach_runtime_objects(self):
@@ -187,6 +187,8 @@ class WebTests(unittest.TestCase):
         self.assertEqual(self.client.get('/api/health').json()['max_concurrent_jobs'], 1)
         self.assertEqual(self.client.get('/openapi.json').status_code, 200)
         html = self.client.get('/?mode=offline').text
+        self.assertIn('value="posthoc" selected>整段轨迹融合', html)
+        self.assertIn('value="640">640 · 速度优先', html)
         self.assertIn('class="module-sidebar"', html)
         self.assertLess(html.index('id="online-tab"'), html.index('id="offline-tab"'))
         self.assertLess(html.index('id="offline-tab"'), html.index('id="showroom-link"'))
@@ -233,6 +235,25 @@ class WebTests(unittest.TestCase):
         self.assertEqual(self.client.get('/api/jobs/no-such-job').status_code, 404)
         self.assertEqual(self.client.post('/api/jobs/no-such-job/stop', headers=self.headers).status_code, 404)
 
+    def test_offline_api_defaults_to_fused_final_identities(self):
+        path = self.root/'default-fusion.avi'
+        video(path, count=10)
+        upload = self.upload(path)
+        invalid = self.client.post('/api/jobs/offline', json={'upload_ids':[upload],
+            'options':{'offline_identity_mode':'streaming','reid_threshold':.2}}, headers=self.headers)
+        self.assertEqual(invalid.status_code, 422)
+        response = self.client.post('/api/jobs/offline', json={'upload_ids':[upload],
+                                    'options':{'reid_threshold':.2}},
+                                    headers=self.headers)
+        self.assertEqual(response.status_code, 202, response.text)
+        job_id = response.json()['id']
+        job = await_terminal(self.client, job_id)
+        self.assertEqual(job['status'], 'completed', job)
+        mapping = self.client.get(f'/api/jobs/{job_id}/artifacts/id_mapping.json').json()
+        self.assertEqual(mapping['identity_mode'], 'posthoc')
+        self.assertEqual(mapping['cameras'][0]['frames'], 10)
+        self.assertTrue(any(t['global_id'] is not None for t in mapping['tracks']))
+
     def test_offline_worker_count_is_validated_before_job_creation(self):
         for workers in (0, 5, True, 1.5, '2'):
             response=self.client.post('/api/jobs/offline',json={
@@ -246,13 +267,14 @@ class WebTests(unittest.TestCase):
             path=self.root/f'{i}.avi'
             video(path, count=8+i, shape=(160+i*16,160+i*32))
             ids.append(self.upload(path))
-        response=self.client.post('/api/jobs/offline', json={'upload_ids':ids,'options':{'min_reid_frames':2}},headers=self.headers)
+        response=self.client.post('/api/jobs/offline', json={'upload_ids':ids,'options':{
+            'offline_identity_mode':'streaming','min_reid_frames':2}},headers=self.headers)
         self.assertEqual(response.status_code,202,response.text)
         job_id=response.json()['id']
         job=await_terminal(self.client,job_id)
         self.assertEqual(job['status'],'completed',job)
         self.assertEqual(job['processed_frames'],27)
-        self.assertEqual(job['offline_workers'],1)
+        self.assertEqual(job['offline_workers'],2)
         self.assertEqual(job['identity_count'],0)  # 10-frame clips end before the 1 s GID delay.
         self.assertEqual(len(job['artifacts']),7)
         self.assertIn('global_decisions.jsonl', {item['name'] for item in job['artifacts']})

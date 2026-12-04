@@ -39,7 +39,7 @@
           <details class="parameter-group" open>
             <summary>检测与特征提取 <span>通用</span></summary>
             <div class="field"><label for="confidence">检测置信度<small>降低漏检，低分框不能独立建轨</small></label><input id="confidence" data-option="confidence" type="number" min="0.05" max="1" step="0.05" value="0.20"></div>
-            <div class="field"><label for="detector-imgsz">检测分辨率<small>远处小目标建议 1280</small></label><select id="detector-imgsz" data-option="detector_imgsz" data-type="int"><option>640</option><option>960</option><option selected>1280</option><option>1536</option></select></div>
+            <div class="field"><label for="detector-imgsz">检测分辨率</label><select id="detector-imgsz" data-option="detector_imgsz" data-type="int"><option value="640">640 · 速度优先</option><option value="960">960</option><option value="1280" selected>1280 · 准确率优先</option><option value="1536">1536</option></select></div>
             <div class="field"><label for="batch-size">特征提取批大小<small>显存不足时降为 1</small></label><select id="batch-size" data-option="batch_size" data-type="int"><option>1</option><option selected>2</option><option>4</option><option>8</option><option>16</option></select></div>
           </details>
 
@@ -55,7 +55,7 @@
           </details>
 
           <details class="parameter-group" open>
-            <summary>全局身份匹配 <span>直接 GID</span></summary>
+            <summary>全局身份匹配</summary>
             <div class="field"><label for="threshold">常规匹配阈值<small>越小越保守</small></label><input id="threshold" data-option="reid_threshold" type="number" min="0.01" max="1" step="0.01" value="0.35"></div>
             <div class="field"><label for="global-margin">候选最小差距</label><input id="global-margin" data-option="global_reid_margin" type="number" min="0" max="1" step="0.01" value="0.02"></div>
             <div class="field streaming-only"><label for="strong-threshold">强匹配阈值</label><input id="strong-threshold" data-option="global_reid_strong_threshold" type="number" min="0.01" max="1" step="0.01" value="0.25"></div>
@@ -65,16 +65,20 @@
             <div class="field streaming-only"><label for="prototype-merge">原型合并阈值</label><input id="prototype-merge" data-option="global_prototype_merge_threshold" type="number" min="0" max="2" step="0.01" value="0.15"></div>
           </details>
 
-          <details class="parameter-group streaming-only">
-            <summary>临界候选与特征质量 <span>直接 GID</span></summary>
-            <div class="field"><label for="borderline-frames">临界确认帧数</label><input id="borderline-frames" data-option="global_borderline_confirm_frames" data-type="int" type="number" min="1" max="300" step="1" value="15"></div>
-            <div class="field"><label for="borderline-ratio">临界支持比例</label><input id="borderline-ratio" data-option="global_borderline_confirm_ratio" type="number" min="0.01" max="1" step="0.01" value="0.80"></div>
-            <div class="field"><label for="borderline-threshold">临界确认阈值</label><input id="borderline-threshold" data-option="global_borderline_confirm_threshold" type="number" min="0.01" max="2" step="0.01" value="0.35"></div>
+          <details class="parameter-group">
+            <summary>外观特征质量</summary>
             <div class="field"><label for="feature-confidence">入库最低置信度</label><input id="feature-confidence" data-option="global_feature_min_confidence" type="number" min="0" max="1" step="0.05" value="0.60"></div>
             <div class="field"><label for="feature-box-height">入库最小框高</label><input id="feature-box-height" data-option="global_feature_min_box_height" data-type="int" type="number" min="1" max="4096" step="1" value="96"></div>
             <div class="field"><label for="feature-box-height-ratio">低分辨率框高比例<small>按画面高度缩放像素下限</small></label><input id="feature-box-height-ratio" data-option="global_feature_min_box_height_ratio" type="number" min="0" max="1" step="0.001" value="0.067"></div>
             <div class="field"><label for="feature-occlusion">最大遮挡比例</label><input id="feature-occlusion" data-option="global_feature_max_occlusion" type="number" min="0" max="1" step="0.05" value="0.20"></div>
             <div class="field"><label for="feature-visibility">最低可见比例<small>检测框突然缩短时禁止入库</small></label><input id="feature-visibility" data-option="global_feature_min_visibility" type="number" min="0" max="1" step="0.05" value="0.65"></div>
+          </details>
+
+          <details class="parameter-group streaming-only">
+            <summary>身份确认与图库更新 <span>直接 GID</span></summary>
+            <div class="field"><label for="borderline-frames">临界确认帧数</label><input id="borderline-frames" data-option="global_borderline_confirm_frames" data-type="int" type="number" min="1" max="300" step="1" value="15"></div>
+            <div class="field"><label for="borderline-ratio">临界支持比例</label><input id="borderline-ratio" data-option="global_borderline_confirm_ratio" type="number" min="0.01" max="1" step="0.01" value="0.80"></div>
+            <div class="field"><label for="borderline-threshold">临界确认阈值</label><input id="borderline-threshold" data-option="global_borderline_confirm_threshold" type="number" min="0.01" max="2" step="0.01" value="0.35"></div>
             <div class="field"><label for="feature-update-distance">图库更新距离上限</label><input id="feature-update-distance" data-option="global_feature_update_max_distance" type="number" min="0.01" max="2" step="0.01" value="0.35"></div>
             <div class="field"><label for="reassign-threshold">纠错候选阈值</label><input id="reassign-threshold" data-option="global_revalidate_reassign_threshold" type="number" min="0.01" max="2" step="0.01" value="0.35"></div>
             <div class="field"><label for="reassign-margin">纠错领先距离</label><input id="reassign-margin" data-option="global_revalidate_reassign_margin" type="number" min="0.01" max="1" step="0.01" value="0.06"></div>
@@ -101,12 +105,12 @@
 
           <details id="offline-concurrency" class="parameter-group offline-only" data-mode="offline" hidden>
             <summary>离线融合与性能 <span>离线</span></summary>
-            <div class="field"><label for="offline-identity-mode">GID 生成方式<small>推荐直接使用终端匹配链路</small></label><select id="offline-identity-mode" data-option="offline_identity_mode" data-type="string"><option value="streaming" selected>直接 GID（推荐）</option><option value="posthoc">两阶段融合（旧版）</option></select></div>
-            <p id="offline-mode-help" class="muted">使用与 start_accuracy.ps1 相同的 queue=2、媒体时间轴和 GlobalIDManager，预览与输出直接显示 GID。</p>
+            <div class="field"><label for="offline-identity-mode">GID 生成方式</label><select id="offline-identity-mode" data-option="offline_identity_mode" data-type="string"><option value="posthoc" selected>整段轨迹融合（推荐）</option><option value="streaming">直接 GID</option></select></div>
+            <p id="offline-mode-help" class="muted" aria-live="polite"></p>
             <div class="field posthoc-only" hidden><label for="min-frames">身份融合最少特征帧</label><input id="min-frames" data-option="min_reid_frames" data-type="int" type="number" min="1" max="64" value="10"></div>
             <div class="field posthoc-only" hidden><label for="offline-gallery-size">代表特征图库容量</label><input id="offline-gallery-size" data-option="offline_gallery_size" data-type="int" type="number" min="1" max="256" value="32"></div>
             <div class="field posthoc-only" hidden><label for="offline-gallery-match">图库匹配策略</label><select id="offline-gallery-match" data-option="offline_gallery_match" data-type="string"><option>pairwise</option><option selected>bidirectional</option></select></div>
-            <div class="field posthoc-only" hidden><label for="offline-workers">离线并行路数</label><select id="offline-workers" data-option="offline_workers" data-type="int"><option value="1">1 路（低显存）</option><option value="2" selected>2 路（推荐）</option><option value="3">3 路</option><option value="4">4 路</option></select></div>
+            <div class="field"><label for="offline-workers">离线并行路数</label><select id="offline-workers" data-option="offline_workers" data-type="int"><option value="1">1 路（低显存）</option><option value="2" selected>2 路（推荐）</option><option value="3">3 路</option><option value="4">4 路</option></select></div>
           </details>
         </details>
         <div id="form-error" class="error" role="alert" hidden></div><button class="primary full" id="start" type="submit">开始在线追踪 <span>→</span></button><p class="local-note">本地推理 · 视频与模型数据保留在本机</p>

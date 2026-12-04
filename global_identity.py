@@ -15,7 +15,7 @@ from offline_association import RepresentativeGallery, feature_distance
 def normalize_feature(feature):
     feature = np.asarray(feature, dtype=np.float32).reshape(-1)
     norm = np.linalg.norm(feature)
-    if not feature.size or not np.all(np.isfinite(feature)) or norm <= 1e-12:
+    if not feature.size or not np.isfinite(norm) or norm <= 1e-12:
         return None
     return feature / norm
 
@@ -113,6 +113,8 @@ class LocalTrackState:
         self.blocked_ids = set()
         self.temporary_blocked_ids = {}
         self.last_candidates = []
+        self.ambiguous_at = None
+        self.ambiguous_leader = None
 
     def block_temporarily(self, global_id, now, seconds):
         if global_id is None:
@@ -145,6 +147,9 @@ class LocalTrackState:
             if self.first_bbox is None:
                 self.first_bbox = normalized_bbox
             self.last_bbox = normalized_bbox
+        return self.add_feature(feature, quality)
+
+    def add_feature(self, feature, quality):
         if feature is None or not np.isfinite(quality) or quality <= 0:
             return None
         feature = normalize_feature(feature)
@@ -203,6 +208,8 @@ class GlobalIdentity:
         self.prototype_masses = []
         self.prototype_qualities = []
         self.prototype_counts = []
+        self.prototype_revision = 0
+        self.candidate_gallery = None
         self.created_at = self.last_seen = float(now)
         self.camera_states = {}
 
@@ -232,6 +239,7 @@ class GlobalIdentity:
             self.prototype_masses.append(quality)
             self.prototype_qualities.append(quality)
             self.prototype_counts.append(1)
+            self.prototype_revision += 1
             return True
         distances = cosine_distance(feature, self.prototype_features)
         nearest = int(np.argmin(distances))
@@ -239,20 +247,66 @@ class GlobalIdentity:
             old_mass = self.prototype_masses[nearest]
             new_mass = old_mass + quality
             merged = (self.prototype_features[nearest] * old_mass + feature * quality) / new_mass
-            self.prototype_features[nearest] = normalize_feature(merged)
+            merged = normalize_feature(merged)
+            if merged is None:
+                return False
+            self.prototype_features[nearest] = merged
             count = self.prototype_counts[nearest]
             self.prototype_qualities[nearest] = (
                 self.prototype_qualities[nearest] * count + quality) / (count + 1)
             self.prototype_counts[nearest] = count + 1
             self.prototype_masses[nearest] = new_mass
+            self.prototype_revision += 1
             return True
         if len(self.prototype_features) < self.max_prototypes:
             self.prototype_features.append(feature.copy())
             self.prototype_masses.append(quality)
             self.prototype_qualities.append(quality)
             self.prototype_counts.append(1)
+            self.prototype_revision += 1
             return True
         return False
+
+
+class _PrototypeBlock:
+    """Packed unit vectors for exact nearest-prototype and centroid scoring."""
+
+    def __init__(self, counts, dimension):
+        self.counts = counts
+        self.starts = np.cumsum((0,) + counts[:-1])
+        self.vectors = np.empty((sum(counts), dimension), dtype=np.float32)
+        self.centers = np.empty((len(counts), dimension), dtype=np.float32)
+        self.versions = [None] * len(counts)
+
+    def score(self, people, query, metric, mode, strong_threshold):
+        for i, person in enumerate(people):
+            version = (person, person.prototype_revision)
+            if self.versions[i] == version:
+                continue
+            features = np.asarray(person.prototype_features)
+            start = self.starts[i]
+            self.vectors[start:start + self.counts[i]] = features / np.linalg.norm(
+                features, axis=1, keepdims=True)
+            center = mean_feature(features, person.prototype_qualities)
+            self.centers[i] = center if center is not None else np.nan
+            self.versions[i] = version
+
+        distances = np.clip(1.0 - self.vectors @ query, 0., 2.)
+        nearest = np.minimum.reduceat(distances, self.starts)
+        if metric == 'euclidean':
+            nearest = np.sqrt(2. * nearest)
+        if mode == 'topk':
+            return nearest
+        if metric == 'euclidean':
+            centers = np.linalg.norm(self.centers - query, axis=1)
+        else:
+            centers = 1.0 - self.centers @ query
+        if mode == 'centroid':
+            return centers
+        scores = np.maximum(nearest, centers)
+        if mode in ('adaptive', 'bidirectional') and strong_threshold is not None:
+            return np.where((nearest <= strong_threshold) & np.isfinite(centers), nearest, scores)
+        return scores
 
 
 class GlobalIDManager:
@@ -380,9 +434,78 @@ class GlobalIDManager:
         self.pending_timeout = pending_timeout
         self.local_tracks = {}
         self.global_tracks = {}
+        self._prototype_blocks = {}
         self.next_global_id = 1
         self._frame_camera = None
         self._frame_local_ids = set()
+        self._contested_gids = {}
+
+    def _rank_newcomers(self, camera_id, tracks, now):
+        """Compare simultaneous claims to an existing GID before anyone takes it."""
+        windows = []
+        if len(tracks) < 2 or self.strong_threshold is None or not self.global_tracks:
+            return {}
+        for track in tracks:
+            state = self.local_tracks.get((camera_id, int(track['local_id'])))
+            if state is None:
+                if self.min_features > 1 or self.aggregate_frames > 1 or self.delay_seconds > 0:
+                    continue
+                state = LocalTrackState(camera_id, track['local_id'], now, self.track_feature_size, self.aggregate_frames)
+            if (state.global_id is not None or state.candidate_source in ('position', 'position_short')
+                    or track['feature'] is None or not np.isfinite(track['feature_quality']) or track['feature_quality'] <= 0
+                    or now - state.first_seen < self.delay_seconds
+                    or len(state.features) + 1 < self.min_features
+                    or len(state.pending_features) + 1 < self.aggregate_frames):
+                continue
+            windows.append((state, track))
+        if len(windows) < 2:
+            return {}
+        claims, priority = {}, {}
+        for state, track in windows:
+            features = [*state.pending_features, track['feature']][-self.aggregate_frames:]
+            weights = [*state.pending_qualities, track['feature_quality']][-self.aggregate_frames:]
+            query = mean_feature(features, weights)
+            ranked = self._candidates(state, query, now, features, weights)
+            if self._clear_leader(ranked) and ranked[0][1] < self.candidate_threshold:
+                gid, score = ranked[0]
+                claims.setdefault(gid, []).append((score, state.local_id))
+                priority[state.local_id] = score
+        for gid, contenders in claims.items():
+            if len(contenders) > 1:
+                contenders.sort()
+                if contenders[1][0] - contenders[0][0] < self.margin:
+                    # Even a weaker third claimant must wait for the two leaders.
+                    for _, local_id in contenders:
+                        self._contested_gids[local_id] = gid
+        return priority
+
+    def _seed_known_identity(self, camera_id, track, now):
+        if not self.global_tracks or self.strong_threshold is None:
+            return
+        quality = track['feature_quality']
+        if (track['feature'] is None or not np.isfinite(quality) or quality <= 0
+                or quality < self.anchor_min_confidence):
+            return
+        key = (int(camera_id), int(track['local_id']))
+        state = self.local_tracks.get(key)
+        if state is None:
+            state = LocalTrackState(*key, now, self.track_feature_size, self.aggregate_frames)
+        elif state.features or state.global_id is not None or state.assignment_started is not None:
+            return
+        # The mature crop and each accepted earlier crop must independently
+        # identify the same person in another camera.
+        ranked = self._candidates(state, track['feature'], now)
+        if not self._clear_leader(ranked) or ranked[0][1] > self.strong_threshold:
+            return
+        gid = ranked[0][0]
+        if not any(cam != state.camera_id for cam in self.global_tracks[gid].camera_states):
+            return
+        for feature, weight in track['initial_features']:
+            ranked = self._candidates(state, feature, now)
+            if (self._clear_leader(ranked) and ranked[0][0] == gid
+                    and ranked[0][1] <= self.strong_threshold):
+                self.local_tracks[key] = state
+                state.add_feature(feature, weight)
 
     def update_camera(self, camera_id, tracks, now):
         """Associate a complete camera frame with exclusive same-camera GIDs.
@@ -397,10 +520,6 @@ class GlobalIDManager:
         self._frame_camera = int(camera_id)
         self._frame_local_ids = local_ids
         result = {}
-        def priority(track):
-            state = self.local_tracks.get((int(camera_id), int(track['local_id'])))
-            confirmed = state is not None and state.global_id is not None
-            return (not confirmed, -track['feature_quality'], int(track['local_id']))
         try:
             for state in self.local_tracks.values():
                 if state.camera_id == int(camera_id):
@@ -409,6 +528,8 @@ class GlobalIDManager:
             # reassigned. Resolve such existing conflicts before updating galleries.
             owners = {}
             for track in tracks:
+                if track.get('initial_features'):
+                    self._seed_known_identity(camera_id, track, now)
                 state = self.local_tracks.get((int(camera_id), int(track['local_id'])))
                 if state is not None and state.global_id is not None:
                     owners.setdefault(state.global_id, []).append((state, track))
@@ -430,6 +551,12 @@ class GlobalIDManager:
                 for state, _ in contenders[1:]:
                     self._reset_identity(state, gid, now)
                     self._log(state, 'same_camera_conflict', gid)
+            appearance = self._rank_newcomers(int(camera_id), tracks, now)
+            def priority(track):
+                lid = int(track['local_id'])
+                state = self.local_tracks.get((int(camera_id), lid))
+                confirmed = state is not None and state.global_id is not None
+                return (not confirmed, appearance.get(lid, float('inf')), -track['feature_quality'], lid)
             for track in sorted(tracks, key=priority):
                 result[track['local_id']] = self.update_track(
                     camera_id, track['local_id'], track['feature'], track['bbox'],
@@ -437,6 +564,7 @@ class GlobalIDManager:
         finally:
             self._frame_camera = None
             self._frame_local_ids = set()
+            self._contested_gids.clear()
         return result
 
     def update_track(self, camera_id, local_id, feature, bbox, quality, now):
@@ -504,10 +632,12 @@ class GlobalIDManager:
             return None
         distances = self._candidates(state, aggregated, now, window, window_weights)
         best = distances[0] if distances else None
+        if best and self._contested_gids.get(state.local_id) == best[0]:
+            self._defer_ambiguous(state, distances, now)
+            return None
 
+        separated = self._clear_leader(distances)
         if retry_cooldown:
-            separated = (best is not None and
-                (len(distances) == 1 or distances[1][1] - best[1] >= self.margin))
             retry_limit = (self.strong_threshold if self.strong_threshold is not None
                            else self.threshold)
             if best and best[1] <= retry_limit and separated:
@@ -522,9 +652,25 @@ class GlobalIDManager:
         # With an explicit strong threshold, a clear high-confidence match can
         # bind immediately. Wider or ambiguous candidates remain private until
         # enough later views support the same identity.
+        if (self.strong_threshold is not None and best and best[1] < self.candidate_threshold
+                and not separated):
+            # An arbitrary rank-1 must neither receive votes nor reserve a GID
+            # against another person in the same camera. Recheck the next window.
+            self._defer_ambiguous(state, distances, now)
+            return None
+        if state.ambiguous_at is not None:
+            # A marginal rank reversal right after a tie must not take a GID
+            # from a clearer track in the next frame. Keep this claim private.
+            clear_gap = len(distances) > 1 and distances[1][1] - best[1] >= self.revalidate_reassign_margin
+            if (now - state.ambiguous_at <= self.pending_timeout and best
+                    and best[1] < self.candidate_threshold and not clear_gap
+                    and state.ambiguous_leader != best[0]):
+                state.ambiguous_leader = best[0]
+                self._log(state, 'ambiguous_pending', None, candidates=distances[:3])
+                return None
+            state.ambiguous_at = state.ambiguous_leader = None
         started_now = False
         if state.candidate_id is None and best and best[1] < self.candidate_threshold:
-            separated = len(distances) == 1 or distances[1][1] - best[1] >= self.margin
             if (self.strong_threshold is not None and best[1] <= self.strong_threshold
                     and separated):
                 self._add_global_feature(best[0], aggregated, weight)
@@ -549,7 +695,7 @@ class GlobalIDManager:
             # crop. This is the stable part of the original temporal gate.
             for sample in window:
                 ranked = self._candidates(state, sample, now)
-                rank_id = ranked[0][0] if ranked else None
+                rank_id = ranked[0][0] if self._clear_leader(ranked) else None
                 state.candidate_rank_ids.append(rank_id)
                 state.candidate_matches.append(rank_id == candidate)
             # Active valid evidence keeps a pending decision alive even when a
@@ -570,26 +716,24 @@ class GlobalIDManager:
                            if state.candidate_rank_ids else 0.0)
                 final_limit = (self.threshold if self.strong_threshold is None
                                else self.borderline_confirm_threshold)
-                separated = (final and
-                    (len(final) == 1 or final[1][1] - final[0][1] >= self.margin))
+                separated = self._clear_leader(final)
                 strong_alternative = (self.strong_threshold is not None and final
                     and final[0][0] != candidate and final[0][1] <= self.strong_threshold
-                    and (len(final) == 1 or final[1][1] - final[0][1] >= self.margin))
+                    and separated)
                 ratio_ok = (True if self.strong_threshold is None
                             else support >= self.borderline_confirm_ratio)
-                # Stable frame-level support can resolve nearly identical old
-                # galleries without minting another duplicate GID.
-                stable_winner = (self.strong_threshold is not None and final
-                    and support >= max(.9, self.borderline_confirm_ratio))
                 if strong_alternative:
                     replacement = final[0][0]
                     self._admit_candidate_features(replacement, state, evidence)
                     self._bind(state, replacement, now, 'borderline_reassigned_strong')
-                elif (separated or stable_winner) and ratio_ok and final[0][1] <= final_limit:
+                elif separated and ratio_ok and final[0][1] <= final_limit:
                     self._admit_candidate_features(final_candidate, state, evidence)
                     action = ('borderline_confirmed' if final_candidate == candidate
                               else 'borderline_reassigned')
                     self._bind(state, final_candidate, now, action)
+                elif (self.strong_threshold is not None and final and not separated
+                      and final[0][1] < self.candidate_threshold):
+                    self._defer_ambiguous(state, final, now)
                 else:
                     max_observed = state.candidate_matches.maxlen
                     if (self.strong_threshold is not None and final
@@ -621,6 +765,14 @@ class GlobalIDManager:
         self._bind(state, self._new_global_id(state, now), now, 'new')
         return state.global_id
 
+    def _clear_leader(self, ranked):
+        return bool(ranked) and (len(ranked) == 1 or ranked[1][1] - ranked[0][1] >= self.margin)
+
+    def _defer_ambiguous(self, state, ranked, now):
+        state.clear_candidate()
+        state.ambiguous_at, state.ambiguous_leader = now, None
+        self._log(state, 'ambiguous_pending', None, candidates=ranked[:3])
+
     def _admit_candidate_features(self, global_id, state, evidence):
         if self.match_strategy == 'bidirectional':
             for feature, quality in zip(state.candidate_features, state.candidate_qualities):
@@ -645,19 +797,37 @@ class GlobalIDManager:
             # Otherwise repeated short gaps can keep an ambiguous person pending forever.
 
     def _candidates(self, state, feature, now, features=None, qualities=None):
+        occupied = self._occupied_ids(state, now)
+        people = list(self.global_tracks.values())
         distances = []
-        for global_id, identity in self.global_tracks.items():
-            if state.identity_blocked(global_id, now) or self._global_active_in_same_camera(global_id, state, now):
-                continue
-            if self.match_strategy == 'bidirectional' and features is not None and len(features) >= 2:
-                query = RepresentativeGallery(list(features), list(qualities) if qualities is not None else None,
-                                               limit=12, metric=self.metric)
-                gallery = RepresentativeGallery(identity.features, limit=12, metric=self.metric)
-                distance = query.distance(gallery, 'bidirectional')
-            else:
-                distance = self._identity_distance(feature, identity)
-            if distance is not None and np.isfinite(distance):
-                distances.append((global_id, distance))
+        query = normalize_feature(feature) if feature is not None else None
+        if self.match_strategy == 'bidirectional' and features is not None and len(features) >= 2:
+            gallery = RepresentativeGallery(features, qualities, limit=12, metric=self.metric)
+            for identity in people:
+                if identity.global_id in occupied or state.identity_blocked(identity.global_id, now):
+                    continue
+                if identity.candidate_gallery is None or identity.candidate_gallery.metric != self.metric:
+                    identity.candidate_gallery = RepresentativeGallery(identity.features, limit=12, metric=self.metric)
+                distance = gallery.distance(identity.candidate_gallery, 'bidirectional')
+                if np.isfinite(distance):
+                    distances.append((identity.global_id, distance))
+        elif query is not None:
+            # Keep refills local when one identity acquires a new prototype.
+            for start in range(0, len(people), 32):
+                block = people[start:start + 32]
+                counts = tuple(len(p.prototype_features) for p in block)
+                if all(counts):
+                    index = self._prototype_blocks.get(start)
+                    if index is None or index.counts != counts or index.vectors.shape[1] != query.size:
+                        index = self._prototype_blocks[start] = _PrototypeBlock(counts, query.size)
+                    scores = index.score(block, query, self.metric, self.match_strategy, self.strong_threshold)
+                else:
+                    scores = (self._identity_distance(feature, p) for p in block)
+                for identity, score in zip(block, scores):
+                    gid = identity.global_id
+                    if (gid not in occupied and not state.identity_blocked(gid, now)
+                            and score is not None and np.isfinite(score)):
+                        distances.append((gid, float(score)))
         state.last_candidates = sorted(distances, key=lambda item: (item[1], item[0]))
         return state.last_candidates
 
@@ -958,10 +1128,10 @@ class GlobalIDManager:
         if not self.same_camera_reconnect or state.first_bbox is None:
             return None
         candidates = []
+        occupied = self._occupied_ids(state, now, include_candidates=False)
         query = mean_feature(state.features, state.feature_qualities)
         for gid, identity in self.global_tracks.items():
-            if (state.identity_blocked(gid, now)
-                    or self._global_confirmed_in_same_camera(gid, state, now)):
+            if gid in occupied or state.identity_blocked(gid, now):
                 continue
             previous = identity.camera_states.get(state.camera_id)
             if previous is None:
@@ -1002,12 +1172,13 @@ class GlobalIDManager:
             return None
         query = mean_feature(state.features, state.feature_qualities)
         candidates = {}
+        occupied = self._occupied_ids(state, now, include_candidates=False)
         for previous in self.local_tracks.values():
             gid = previous.global_id
             if (previous is state or previous.camera_id != state.camera_id
                     or gid is None or state.identity_blocked(gid, now)
                     or previous.last_bbox is None
-                    or self._global_confirmed_in_same_camera(gid, state, now)):
+                    or gid in occupied):
                 continue
             age = state.first_seen - previous.last_seen
             if not 0 <= age <= self.same_camera_short_reconnect_timeout:
@@ -1050,18 +1221,6 @@ class GlobalIDManager:
         state.candidate_entry_spatial = spatial
         return gid, score
 
-    def _global_confirmed_in_same_camera(self, global_id, state, now):
-        for other in self.local_tracks.values():
-            if (other is state or other.camera_id != state.camera_id
-                    or other.global_id != global_id):
-                continue
-            if self._frame_camera == state.camera_id:
-                if other.local_id in self._frame_local_ids:
-                    return True
-            elif abs(now - other.last_seen) <= self.active_timeout:
-                return True
-        return False
-
     def _reserve_position_candidate(self, state, global_id, score, now):
         """Resolve competing positional proposals without detector-order bias."""
         for other in self.local_tracks.values():
@@ -1086,19 +1245,24 @@ class GlobalIDManager:
                       previous_score=previous_score, replacement_score=score)
         return True
 
-    def _global_active_in_same_camera(self, global_id, state, now):
+    def _occupied_ids(self, state, now, include_candidates=True):
+        occupied = set()
         for other in self.local_tracks.values():
             if other is state or other.camera_id != state.camera_id:
                 continue
-            self._expire_candidate(other, now)
-            if global_id not in (other.global_id, other.candidate_id):
-                continue
             if self._frame_camera == state.camera_id:
-                if other.local_id in self._frame_local_ids:
-                    return True
-            elif abs(now - other.last_seen) <= self.active_timeout:
-                return True
-        return False
+                visible = other.local_id in self._frame_local_ids
+            else:
+                visible = abs(now - other.last_seen) <= self.active_timeout
+            if visible:
+                occupied.add(other.global_id)
+                if include_candidates:
+                    self._expire_candidate(other, now)
+                    occupied.add(other.candidate_id)
+        return occupied
+
+    def _global_active_in_same_camera(self, global_id, state, now):
+        return global_id in self._occupied_ids(state, now)
 
     def _distance_values(self, query, gallery):
         fn = euclidean_distance if self.metric == 'euclidean' else cosine_distance
@@ -1156,6 +1320,17 @@ class GlobalIDManager:
                     self._add_global_feature(gid, sample, quality, force_anchor=True)
             else:
                 self._add_global_feature(gid, feature, state.mean_quality(), force_anchor=True)
+                # A track can turn before its first GID is confirmed. Preserve
+                # consistent views of that person without admitting isolated crops.
+                if self.prototype_count > 1 and len(state.features) >= 2 * self.aggregate_frames:
+                    samples, weights = list(state.features), list(state.feature_qualities)
+                    for end in range(self.aggregate_frames, len(samples) + 1, self.aggregate_frames):
+                        window = slice(end - self.aggregate_frames, end)
+                        view = mean_feature(samples[window], weights[window])
+                        if view is not None:
+                            distances = cosine_distance(view, self.global_tracks[gid].prototype_features)
+                            if float(np.min(distances)) > self.prototype_merge_threshold:
+                                self._add_global_feature(gid, view, float(np.mean(weights[window])))
         return gid
 
     def _bind(self, state, global_id, now, action):
@@ -1187,6 +1362,7 @@ class GlobalIDManager:
             self._clear_reconnect_probation(state)
         state.global_id = global_id
         state.last_global_update = now
+        state.ambiguous_at = state.ambiguous_leader = None
         state.clear_candidate()
         state.clear_pending_features()
         state.assignment_started = None
@@ -1221,6 +1397,7 @@ class GlobalIDManager:
             identity.recent_qualities.append(float(quality))
         if not prototype_updated:
             identity.update_prototypes(feature, quality)
+        identity.candidate_gallery = None
         return True
 
     def _touch_global_position(self, global_id, state, now):
@@ -1245,7 +1422,7 @@ class GlobalIDManager:
                 timestamp=state.last_seen, action=action, global_id=global_id,
                 strategy=self.match_strategy, threshold=self.threshold,
                 candidate_threshold=self.candidate_threshold, margin=self.margin, **details))
-        if action not in ('reid_pending', 'borderline_pending', 'borderline_extended',
+        if action not in ('reid_pending', 'ambiguous_pending', 'borderline_pending', 'borderline_extended',
                           'position_pending', 'retry_cooldown'):
             print('[GlobalReID] camera={} local={} action={} assigned_gid={}'.format(
                 state.camera_id, state.local_id, action, global_id))

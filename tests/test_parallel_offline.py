@@ -136,6 +136,39 @@ class ParallelOfflineTests(unittest.TestCase):
             for serial_frame, parallel_frame in zip(*decoded):
                 np.testing.assert_array_equal(serial_frame,parallel_frame)
 
+    def test_direct_mode_parallel_models_and_serial_association_agree(self):
+        results = []
+        for workers in (1, 2):
+            spec, reporter = self.setup_job(f'direct-{workers}', workers)
+            spec['options'].update(offline_identity_mode='streaming',
+                                   global_feature_min_box_height=20)
+            barrier = threading.Barrier(workers, timeout=5)
+            owners = set()
+
+            class OwnedEncoder(Encoder):
+                def __init__(self):
+                    self.owner = threading.get_ident()
+                    owners.add(self.owner)
+                    self.first = True
+
+                def __call__(self, frame, boxes, camera_id=None):
+                    if self.owner != threading.get_ident():
+                        raise AssertionError('模型跨线程共享')
+                    if self.first:
+                        self.first = False
+                        barrier.wait()
+                    return super().__call__(frame, boxes, camera_id)
+
+            with patch('demo_stream.reid_feature_quality_details', return_value=(.95, 'accepted')):
+                run_offline(spec, None, None, reporter, model_factory=lambda: (Detector(), OwnedEncoder()))
+            self.assertEqual(len(owners), workers)
+            output = Path(spec['directory']) / 'artifacts'
+            mapping = json.loads((output / 'id_mapping.json').read_text())
+            rows = [json.loads(row) for row in (output / 'tracks.jsonl').read_text().splitlines()]
+            self.assertTrue(any(row['global_id'] is not None for row in rows))
+            results.append((mapping['tracks'], [(r['camera_id'], r['frame'], r['global_id']) for r in rows]))
+        self.assertEqual(results[0], results[1])
+
     def test_rendering_also_runs_in_parallel(self):
         spec, reporter = self.setup_job('render-overlap')
         barrier = threading.Barrier(2, timeout=5)
@@ -154,6 +187,29 @@ class ParallelOfflineTests(unittest.TestCase):
         with patch('web.pipeline.MP4Writer', BarrierWriter):
             run_offline(spec,None,None,reporter,model_factory=lambda:(Detector(),Encoder()))
         self.assertEqual(len(reporter.artifacts()),6)
+
+    def test_direct_mode_infers_next_frame_while_previous_frame_encodes(self):
+        spec, _ = self.setup_job('encode-overlap', 1)
+        spec.update(sources=self.sources[-1:], names=['one'])
+        spec['options']['offline_identity_mode'] = 'streaming'
+        reporter = Reporter(spec, queue.Queue(), threading.Event())
+        next_frame = threading.Event()
+
+        class WaitingWriter(MP4Writer):
+            def write(self, pixels, timestamp):
+                if self.count == 0 and not next_frame.wait(4):
+                    raise AssertionError('编码阻塞了下一帧推理')
+                super().write(pixels, timestamp)
+
+        def infer(frame, timestamp):
+            if tracker.return_value.process.call_count == 2:
+                next_frame.set()
+            return []
+
+        with patch('web.pipeline.CameraTracker') as tracker, patch('web.pipeline.MP4Writer', WaitingWriter):
+            tracker.return_value.process.side_effect = infer
+            run_offline(spec, Detector(), Encoder(), reporter)
+        self.assertEqual(reporter.state['processed_frames'], 9)
 
     def test_cancel_stops_running_and_queued_videos(self):
         spec, reporter = self.setup_job('cancel')

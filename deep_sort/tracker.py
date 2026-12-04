@@ -68,7 +68,7 @@ class Tracker:
         for track in self.tracks:
             track.predict(self.kf)
 
-    def update(self, detections):
+    def update(self, detections, timestamp=None, max_age_seconds=None):
         """Perform measurement update and track management.
 
         Parameters
@@ -77,7 +77,12 @@ class Tracker:
             A list of detections at the current time step.
 
         """
-        # Run matching cascade.
+        if timestamp is not None and not np.isfinite(timestamp):
+            timestamp = None
+        if timestamp is not None and max_age_seconds is not None and max_age_seconds > 0:
+            # A reconnect can skip seconds without producing a single empty frame.
+            self.tracks = [t for t in self.tracks if t.last_observed_at is None
+                           or timestamp - t.last_observed_at <= max_age_seconds]
         matches, unmatched_tracks, unmatched_detections = \
             self._match(detections)
 
@@ -85,11 +90,13 @@ class Tracker:
         for track_idx, detection_idx in matches:
             self.tracks[track_idx].update(
                 self.kf, detections[detection_idx])
+            if timestamp is not None:
+                self.tracks[track_idx].last_observed_at = timestamp
         for track_idx in unmatched_tracks:
             self.tracks[track_idx].mark_missed()
         for detection_idx in unmatched_detections:
             if detections[detection_idx].confidence >= self.new_track_min_confidence:
-                self._initiate_track(detections[detection_idx])
+                self._initiate_track(detections[detection_idx], timestamp)
         self.tracks = [t for t in self.tracks if not t.is_deleted()]
 
         # Update distance metric.
@@ -149,9 +156,9 @@ class Tracker:
         unmatched_tracks = list(set(unmatched_tracks_a + unmatched_tracks_b))
         return matches, unmatched_tracks, unmatched_detections
 
-    def _initiate_track(self, detection):
+    def _initiate_track(self, detection, timestamp=None):
         mean, covariance = self.kf.initiate(detection.to_xyah())
         self.tracks.append(Track(
             mean, covariance, self._next_id, self.n_init, self.max_age,
-            detection.feature, detection.confidence))
+            detection.feature, detection.confidence, timestamp))
         self._next_id += 1

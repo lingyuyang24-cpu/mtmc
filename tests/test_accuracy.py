@@ -583,6 +583,53 @@ class CameraTrackerTests(unittest.TestCase):
         predicted = tracker.process(self.frame)
         self.assertEqual(predicted, [])
 
+    def test_first_mature_crop_can_match_a_known_person_using_earlier_clean_crops(self):
+        self.args.tracker_n_init = 3
+        self.args.global_feature_min_track_hits = 4
+        self.args.global_min_features = self.args.global_feature_aggregate_frames = 3
+        detector = SimpleNamespace(detect_image_with_scores=lambda image: ([[20, 20, 40, 80]], [.95]))
+        tracker = CameraTracker(1, detector, lambda frame, boxes, camera_id: [A] * len(boxes), self.args)
+        manager = GlobalIDManager(delay_seconds=0, min_features=3, aggregate_frames=3,
+                                  strong_threshold=.25, same_camera_reconnect=False)
+        for tick in range(3):
+            known = manager.update_camera(0, [observation(9)], tick)[9]
+        for tick in range(5):
+            rows = tracker.process(self.frame, 3 + tick)
+            gids = manager.update_camera(1, rows, 3 + tick)
+            if tick < 2:
+                self.assertEqual(rows, [])
+            elif tick == 2:
+                self.assertIsNone(gids[1])
+            else:
+                self.assertEqual(gids[1], known)
+                self.assertEqual(len(rows[0].get('initial_features', ())), 2 if tick == 3 else 0)
+
+    def test_early_features_must_pass_crop_quality_and_match_the_mature_appearance(self):
+        self.args.tracker_n_init = self.args.global_feature_min_track_hits = 3
+        scores = iter([.95, .5, .95])
+        vectors = iter([B, A, A])
+        detector = SimpleNamespace(detect_image_with_scores=lambda image: ([[20, 20, 40, 80]], [next(scores)]))
+        tracker = CameraTracker(0, detector, lambda *args, **kw: [next(vectors)], self.args)
+        self.assertEqual(tracker.process(self.frame), [])
+        self.assertEqual(tracker.process(self.frame), [])
+        row, = tracker.process(self.frame)
+        self.assertEqual(row['feature_quality_reason'], 'accepted')
+        self.assertFalse(row.get('initial_features'))
+
+    def test_missed_observation_discards_unpublished_early_crops(self):
+        self.args.tracker_n_init = 2
+        self.args.global_feature_min_track_hits = 4
+        boxes = iter([[[20, 20, 40, 80]]] * 2 + [[]] + [[[20, 20, 40, 80]]] * 2)
+        def detect(image):
+            batch = next(boxes)
+            return batch, [.95] * len(batch)
+        tracker = CameraTracker(0, SimpleNamespace(detect_image_with_scores=detect),
+                                lambda frame, batch, camera_id: [A] * len(batch), self.args)
+        outputs = [tracker.process(self.frame) for _ in range(5)]
+        self.assertFalse(outputs[2])
+        self.assertEqual(outputs[1][0]['local_id'], outputs[4][0]['local_id'])
+        self.assertEqual(len(outputs[4][0]['initial_features']), 1)
+
     def test_invalid_embeddings_use_motion_without_contaminating_appearance(self):
         detector = SimpleNamespace(detect_image_with_scores=lambda image: ([[20, 20, 40, 80]], [0.9]))
         for invalid in ([0, 0], [float('nan'), 1], [float('inf'), 0], None):

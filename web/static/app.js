@@ -137,8 +137,8 @@ function syncOfflineIdentityMode() {
     container.querySelectorAll('input,select,button').forEach(el=>el.disabled=state.busy||!visible);
   });
   $('offline-mode-help').textContent=posthoc
-    ? '旧版先显示 LID，全部视频追踪结束后统一融合并重绘 GID；仅用于结果对照。'
-    : '使用与 start_accuracy.ps1 相同的 queue=2、媒体时间轴和 GlobalIDManager，预览与输出直接显示 GID。';
+    ? '预览显示各机位的局部 ID。全部视频追踪结束后，系统综合整段轨迹，为结果视频和日志分配全局 ID。'
+    : '各路并行推理，按视频时间匹配身份，预览和输出直接显示 GID。';
 }
 function validateStreams(values) {
   if(!values.length)throw new Error('请至少添加一路流地址。');
